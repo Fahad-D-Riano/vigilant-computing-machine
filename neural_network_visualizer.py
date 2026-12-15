@@ -8,10 +8,11 @@ import tkinter as tk
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
-from math import atan2, cos, exp, hypot, log, log1p, pi, sin, sqrt, tanh
+from math import atan2, cos, exp, hypot, isfinite, log, log1p, pi, sin, sqrt, tanh
 from operator import mul
 from pathlib import Path
 from random import Random
+from statistics import fmean
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -33,15 +34,24 @@ BATCH_SIZE = 6
 WARMUP_EPOCHS = 32
 TRIAL_EPOCHS = 24
 VALIDATION_GOAL = 0.95
-MANUAL_HINT = "Explore an input pair, open Experiment agent to acquire labels, or try Depth Lab to train on spirals."
+MANUAL_HINT = "Explore an input pair, open Experiment agent to acquire labels, or compare models in Depth Lab."
 DEPTH_HINT = "Click a raw point to inspect it in both views. Pink: class 0. Cyan: class 1. Gold ring: incorrect prediction."
 RAW_PANEL_FRACTION = 0.34
 DEFAULT_DEPTH_EPOCHS = 120
 MINIBATCH = 16
-ADAM_RATE = 0.01
+MODEL_RATE = 0.01
 ADAM_BETAS = (0.9, 0.999)
 ADAM_EPSILON = 1e-8
+SGD_MOMENTUM = 0.9
+DEFAULT_STUDY_SEEDS = 20
+BOOTSTRAP_DRAWS = 5000
+BOOTSTRAP_SEED = 314159
 DEPTH_SHAPES: dict[str, tuple[int, ...]] = {"deep": (2, 10, 10, 3, 1), "shallow": (2, 44, 1)}
+DATASETS = {"spirals": "Spirals", "circles": "Concentric circles", "moons": "Two moons"}
+COMPARISONS = {"depth": "Depth vs width", "optimizer": "Optimizer", "regularization": "Regularization"}
+ACQUISITIONS = {"adaptive": "Adaptive rules", "learned": "Learned mistake predictor"}
+MODEL_NAMES = {"deep": "Deep", "shallow": "Shallow", "adam": "Adam", "momentum": "SGD+momentum",
+               "plain": "Plain", "dropout": "Dropout", "decay": "Decay", "both": "Both"}
 
 BG = "#080b14"
 PANEL = "#111827"
@@ -55,6 +65,7 @@ PINK = "#f472b6"
 AMBER = "#fbbf24"
 GREEN = "#34d399"
 ON_ACCENT = "#04121a"
+CURVE_COLORS = (CYAN, AMBER, GREEN, PINK)
 
 FONT_CANDIDATES = ("Segoe UI Variable Display", "Segoe UI", "SF Pro Display", "Helvetica Neue", "Inter", "Ubuntu", "DejaVu Sans")
 
@@ -207,6 +218,41 @@ class Trial:
 
 
 @dataclass(frozen=True)
+class QueryContext:
+    features: tuple[float, ...]
+    predicted_label: int
+    predicted_error: float
+
+
+@dataclass(frozen=True)
+class QueryFeedback:
+    predicted_error: float
+    mistake: bool
+
+
+class MistakeRanker:
+    """Online logistic regression on mistakes observed when previously selected labels were bought."""
+
+    feature_names = ("bias", "uncertainty", "signed_probability", "distance", "x", "y")
+    learning_rate = 0.4
+
+    def __init__(self) -> None:
+        self.weights = [0.0] * len(self.feature_names)
+        self.observations = 0
+
+    def describe(self, point: Point, probability: float, distance: float) -> QueryContext:
+        signed = 2 * probability - 1
+        features = (1.0, 1 - abs(signed), signed, min(1.0, 2 * distance), 2 * point[0] - 1, 2 * point[1] - 1)
+        return QueryContext(features, int(probability >= 0.5), sigmoid(sum(map(mul, self.weights, features))))
+
+    def observe(self, context: QueryContext, mistake: bool) -> None:
+        residual = int(mistake) - sigmoid(sum(map(mul, self.weights, context.features)))
+        for i, feature in enumerate(context.features):
+            self.weights[i] += self.learning_rate * residual * feature
+        self.observations += 1
+
+
+@dataclass(frozen=True)
 class Decision:
     number: int
     policy: str
@@ -214,6 +260,7 @@ class Decision:
     labels_used: int
     agent: Trial
     baseline: Trial
+    feedback: tuple[QueryFeedback, ...] = ()
 
 
 class ExperimentTrack:
@@ -254,9 +301,13 @@ def check_budget(budget: int) -> None:
 class ExperimentAgent:
     """Choose labels, test a challenger, and use validation feedback to plan the next round."""
 
-    def __init__(self, seed: int = 7, budget: int = DEFAULT_BUDGET) -> None:
+    def __init__(self, seed: int = 7, budget: int = DEFAULT_BUDGET, acquisition: str = "adaptive") -> None:
         check_budget(budget)
+        if acquisition not in ACQUISITIONS:
+            raise ValueError(f"Unknown acquisition strategy: {acquisition}")
         self.seed, self.budget = seed, budget
+        self.acquisition = acquisition
+        self.ranker = MistakeRanker() if acquisition == "learned" else None
         self.data = MissionData.generate(seed)
         initial = XorNetwork(seed=seed)
         for _ in range(WARMUP_EPOCHS):
@@ -272,6 +323,9 @@ class ExperimentAgent:
     def _plan(self) -> tuple[str, str]:
         if not self.decisions:
             return "coverage", "Only the four corners are labeled. Query points far from known examples."
+        if self.ranker is not None:
+            return "learned", (f"Rank predicted mistakes using {self.ranker.observations} previous query outcomes. "
+                               "Reserve one coverage pick in batches of two or more.")
         last = self.decisions[-1].agent
         gain = (last.before.loss - last.candidate.loss) / last.before.loss if last.before.loss else 0.0
         if not last.accepted:
@@ -280,26 +334,38 @@ class ExperimentAgent:
             return "coverage", f"Validation loss improved by only {gain:.1%}. Look for gaps in coverage."
         return "uncertainty", f"Validation loss fell by {gain:.1%}. Probe uncertain predictions near P(1) = 0.5."
 
-    def _select(self, policy: str, count: int) -> list[Point]:
+    def _select(self, policy: str, count: int) -> tuple[list[Point], list[QueryContext]]:
         def distance(p: Point, q: Point) -> float:
             return (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2
 
         known = [(a, b) for a, b, _ in self.agent.labels]
         nearest = {p: min(distance(p, q) for q in known) for p in self.agent.pool}
         weights: dict[Point, float] = {}
+        contexts: dict[Point, QueryContext] = {}
+        if self.ranker is not None:
+            for p, squared_distance in nearest.items():
+                probability = self.agent.model.forward(*p)[1]
+                contexts[p] = self.ranker.describe(p, probability, sqrt(squared_distance))
         if policy == "uncertainty":
             for p in nearest:
                 probability = self.agent.model.forward(*p)[1]
                 uncertainty = 1 - abs(2 * probability - 1)
                 weights[p] = 0.1 + uncertainty**4
         chosen: list[Point] = []
-        for _ in range(count):
-            point = max(nearest, key=lambda p: nearest[p] ** 0.5 * weights.get(p, 1.0))
+        for i in range(count):
+            if policy == "learned":
+                if count > 1 and i == count - 1:
+                    point = max(nearest, key=nearest.__getitem__)
+                else:
+                    point = max(nearest, key=lambda p: contexts[p].predicted_error *
+                                (0.6 + 0.4 * min(1.0, 2 * sqrt(nearest[p]))))
+            else:
+                point = max(nearest, key=lambda p: nearest[p] ** 0.5 * weights.get(p, 1.0))
             chosen.append(point)
             del nearest[point]
             for p in nearest:
                 nearest[p] = min(nearest[p], distance(p, point))
-        return chosen
+        return chosen, [contexts[p] for p in chosen] if contexts else []
 
     def step(self) -> Decision:
         if self.stop_reason is not None:
@@ -308,9 +374,16 @@ class ExperimentAgent:
         policy, reason = self._plan()
         number = len(self.decisions) + 1
         shuffle_seed = self.seed + number
-        trial = self.agent.challenge(self._select(policy, count), shuffle_seed)
+        points, contexts = self._select(policy, count)
+        trial = self.agent.challenge(points, shuffle_seed)
         control = self.baseline.challenge(self._random.sample(self.baseline.pool, count), shuffle_seed)
-        decision = Decision(number, policy, reason, len(self.agent.labels), trial, control)
+        feedback: list[QueryFeedback] = []
+        if self.ranker is not None:
+            for context, (_, _, target) in zip(contexts, trial.queries):
+                mistake = context.predicted_label != target
+                self.ranker.observe(context, mistake)
+                feedback.append(QueryFeedback(context.predicted_error, mistake))
+        decision = Decision(number, policy, reason, len(self.agent.labels), trial, control, tuple(feedback))
         self.decisions.append(decision)
         self._check_stop()
         return decision
@@ -328,7 +401,9 @@ class ExperimentAgent:
 
     def report(self) -> dict[str, object]:
         return {
-            "benchmark": "continuous-xor-active-learning-v1", "seed": self.seed,
+            "benchmark": "continuous-xor-active-learning-v1", "seed": self.seed, "acquisition": self.acquisition,
+            "ranker": ({"observations": self.ranker.observations, "learning_rate": self.ranker.learning_rate,
+                        "weights": dict(zip(self.ranker.feature_names, self.ranker.weights))} if self.ranker else None),
             "label_budget": self.budget, "labels_used": len(self.agent.labels), "stop_reason": self.stop_reason,
             "validation_accuracy_goal": VALIDATION_GOAL, "batch_size": BATCH_SIZE,
             "warmup_epochs": WARMUP_EPOCHS, "epochs_per_trial": TRIAL_EPOCHS,
@@ -348,27 +423,42 @@ def encode_report(report: dict[str, object]) -> str:
 
 
 @dataclass(frozen=True)
-class SpiralData:
+class ClassificationData:
     train: tuple[Sample, ...]
     validation: tuple[Sample, ...]
     test: tuple[Sample, ...]
 
     @classmethod
-    def generate(cls, seed: int) -> SpiralData:
-        def split(name: str, per_arm: int) -> tuple[Sample, ...]:
-            rng = Random(f"spirals:{seed}:{name}")
+    def generate(cls, seed: int, dataset: str = "spirals") -> ClassificationData:
+        if dataset not in DATASETS:
+            raise ValueError(f"Unknown dataset: {dataset}")
+
+        def split(name: str, per_class: int) -> tuple[Sample, ...]:
+            rng = Random(f"{dataset}:{seed}:{name}")
             points: list[Sample] = []
             for label in (0, 1):
-                for i in range(per_arm):
-                    t = (i + rng.random()) / per_arm
-                    r = 0.12 + 0.88 * t
-                    angle = 1.7 * pi * t + label * pi + rng.gauss(0, 0.10)
-                    points.append((r * cos(angle) + rng.gauss(0, 0.015),
-                                   r * sin(angle) + rng.gauss(0, 0.015), label))
+                for i in range(per_class):
+                    t = (i + rng.random()) / per_class
+                    if dataset == "spirals":
+                        r = 0.12 + 0.88 * t
+                        angle = 1.7 * pi * t + label * pi + rng.gauss(0, 0.10)
+                        x, y, noise = r * cos(angle), r * sin(angle), 0.015
+                    elif dataset == "circles":
+                        r = 0.42 if label == 0 else 0.88
+                        x, y, noise = r * cos(2 * pi * t), r * sin(2 * pi * t), 0.055
+                    else:
+                        x, y = cos(pi * t), sin(pi * t)
+                        if label:
+                            x, y = 1 - x, 0.5 - y
+                        x, y, noise = (x - 0.5) * 0.63, (y - 0.25) * 0.63, 0.05
+                    points.append((x + rng.gauss(0, noise), y + rng.gauss(0, noise), label))
             rng.shuffle(points)
             return tuple(points)
 
         return cls(split("train", 64), split("validation", 32), split("test", 32))
+
+
+SpiralData = ClassificationData  # Existing callers without a dataset argument still get spirals.
 
 
 def sigmoid(logit: float) -> float:
@@ -376,20 +466,57 @@ def sigmoid(logit: float) -> float:
     return (1 if logit >= 0 else e) / (1 + e)
 
 
+@dataclass(frozen=True)
+class TrainingSettings:
+    optimizer: str = "adam"
+    dropout: float = 0.0
+    weight_decay: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.optimizer not in ("adam", "momentum"):
+            raise ValueError(f"Unknown optimizer: {self.optimizer}")
+        if not 0 <= self.dropout < 1:
+            raise ValueError("Dropout probability must be in [0, 1).")
+        if not isfinite(self.weight_decay) or not 0 <= MODEL_RATE * self.weight_decay <= 1:
+            raise ValueError("Weight decay must produce a finite shrink factor between zero and one.")
+
+    def optimizer_report(self) -> dict[str, object]:
+        common: dict[str, object] = {"learning_rate": MODEL_RATE, "batch_size": MINIBATCH}
+        if self.optimizer == "momentum":
+            return {**common, "name": "SGD with momentum", "momentum": SGD_MOMENTUM}
+        return {**common, "name": "AdamW" if self.weight_decay else "Adam",
+                "betas": ADAM_BETAS, "epsilon": ADAM_EPSILON}
+
+
+MODEL_SPECS: dict[str, tuple[tuple[int, ...], TrainingSettings]] = {
+    "deep": (DEPTH_SHAPES["deep"], TrainingSettings()),
+    "shallow": (DEPTH_SHAPES["shallow"], TrainingSettings()),
+    "momentum": (DEPTH_SHAPES["deep"], TrainingSettings("momentum")),
+    "dropout": (DEPTH_SHAPES["deep"], TrainingSettings(dropout=0.15)),
+    "decay": (DEPTH_SHAPES["deep"], TrainingSettings(weight_decay=0.02)),
+    "both": (DEPTH_SHAPES["deep"], TrainingSettings(dropout=0.15, weight_decay=0.02)),
+}
+MODEL_SPECS["adam"] = MODEL_SPECS["plain"] = MODEL_SPECS["deep"]
+STUDY_ARMS: dict[str, tuple[str, ...]] = {"depth": ("deep", "shallow"), "optimizer": ("adam", "momentum"),
+                                         "regularization": ("plain", "dropout", "decay", "both")}
+
+
 class DenseNetwork:
     """Tanh MLP with a linear output logit. The last entry in each neuron's row is its bias."""
 
-    def __init__(self, widths: Sequence[int], seed: int) -> None:
+    def __init__(self, widths: Sequence[int], seed: int, settings: TrainingSettings = TrainingSettings()) -> None:
         if len(widths) < 2 or widths[0] != 2 or widths[-1] != 1 or min(widths) < 1:
-            raise ValueError("A spiral classifier needs two inputs, positive layer widths, and one output.")
+            raise ValueError("A classifier needs two inputs, positive layer widths, and one output.")
         self.widths = tuple(widths)
+        self.settings = settings
+        self.mask_rng = Random(f"dropout:{seed}")
         self.weights: Weights = []
         rng = Random(seed)
         for fan_in, fan_out in zip(widths, widths[1:]):
             limit = sqrt(6 / (fan_in + fan_out))
             self.weights.append([[rng.uniform(-limit, limit) for _ in range(fan_in)] + [0.0] for _ in range(fan_out)])
         self.first_moment = self._zeros()
-        self.second_moment = self._zeros()
+        self.second_moment = self._zeros() if settings.optimizer == "adam" else []
         self.updates = 0
 
     def _zeros(self) -> Weights:
@@ -399,11 +526,26 @@ class DenseNetwork:
     def parameter_count(self) -> int:
         return sum(len(row) for layer in self.weights for row in layer)
 
+    def configuration(self) -> dict[str, object]:
+        return {"layers": self.widths, "parameters": self.parameter_count, "optimizer": self.settings.optimizer_report(),
+                "dropout": self.settings.dropout, "weight_decay": self.settings.weight_decay}
+
     def activations(self, x: float, y: float) -> list[list[float]]:
+        return self._forward(x, y, None)
+
+    def _forward(self, x: float, y: float, slopes: list[list[float]] | None) -> list[list[float]]:
         states = [[x, y]]
         for layer in self.weights[:-1]:
             inputs = states[-1]
-            states.append([tanh(row[-1] + sum(map(mul, row, inputs))) for row in layer])
+            hidden = [tanh(row[-1] + sum(map(mul, row, inputs))) for row in layer]
+            if slopes is not None:
+                # Cache the derivative from the very same mask used in this forward pass.
+                p = self.settings.dropout
+                keep_scale = 1 / (1 - p)
+                mask = [0.0 if self.mask_rng.random() < p else keep_scale for _ in hidden]
+                slopes.append([scale * (1 - h*h) for h, scale in zip(hidden, mask)])
+                hidden = [h * scale for h, scale in zip(hidden, mask)]
+            states.append(hidden)
         output = self.weights[-1][0]
         states.append([output[-1] + sum(map(mul, output, states[-1]))])
         return states
@@ -424,7 +566,8 @@ class DenseNetwork:
             raise ValueError("A mini-batch cannot be empty.")
         gradients = self._zeros()
         for x, y, target in batch:
-            states = self.activations(x, y)
+            slopes: list[list[float]] = []
+            states = self._forward(x, y, slopes if self.settings.dropout else None)
             delta = [(sigmoid(states[-1][0]) - target) / len(batch)]
             for layer in reversed(range(len(self.weights))):
                 inputs = states[layer]
@@ -436,12 +579,28 @@ class DenseNetwork:
                         if upstream is not None:
                             upstream[j] += d * row[j]
                 if upstream is not None:
-                    delta = [d * (1 - value * value) for d, value in zip(upstream, inputs)]
+                    if slopes:
+                        delta = [d * slope for d, slope in zip(upstream, slopes[layer - 1])]
+                    else:
+                        delta = [d * (1 - value * value) for d, value in zip(upstream, inputs)]
         return gradients
 
     def train_batch(self, batch: Sequence[Sample]) -> None:
         gradients = self.gradients(batch)
         self.updates += 1
+        if self.settings.weight_decay:
+            shrink = 1 - MODEL_RATE * self.settings.weight_decay
+            for layer in self.weights:
+                for row in layer:
+                    for j in range(len(row) - 1):
+                        row[j] *= shrink
+        if self.settings.optimizer == "momentum":
+            for layer, grads, velocity in zip(self.weights, gradients, self.first_moment):
+                for row, grad, v in zip(layer, grads, velocity):
+                    for j, g in enumerate(grad):
+                        v[j] = SGD_MOMENTUM * v[j] + g
+                        row[j] -= MODEL_RATE * v[j]
+            return
         b1, b2 = ADAM_BETAS
         c1, c2 = 1 - b1**self.updates, 1 - b2**self.updates
         for layer, grads, first, second in zip(self.weights, gradients, self.first_moment, self.second_moment):
@@ -449,7 +608,7 @@ class DenseNetwork:
                 for j, g in enumerate(grad):
                     m[j] = b1 * m[j] + (1 - b1) * g
                     v[j] = b2 * v[j] + (1 - b2) * g * g
-                    row[j] -= ADAM_RATE * (m[j] / c1) / (sqrt(v[j] / c2) + ADAM_EPSILON)
+                    row[j] -= MODEL_RATE * (m[j] / c1) / (sqrt(v[j] / c2) + ADAM_EPSILON)
 
 
 class DepthTrack:
@@ -488,14 +647,21 @@ def check_epochs(epochs: int) -> None:
 
 
 class DepthExperiment:
-    """Paired depth-versus-width experiment with one shared mini-batch order."""
+    """Matched comparison: same splits, shuffled batches, and update budget for every arm."""
 
-    def __init__(self, seed: int = 7, epochs: int = DEFAULT_DEPTH_EPOCHS) -> None:
+    def __init__(self, seed: int = 7, epochs: int = DEFAULT_DEPTH_EPOCHS,
+                 dataset: str = "spirals", comparison: str = "depth") -> None:
         check_epochs(epochs)
+        if comparison not in STUDY_ARMS:
+            raise ValueError(f"Unknown comparison: {comparison}")
         self.seed, self.epoch_limit, self.epoch = seed, epochs, 0
-        self.data = SpiralData.generate(seed)
-        self.tracks = {name: DepthTrack(DenseNetwork(shape, seed), self.data.validation)
-                       for name, shape in DEPTH_SHAPES.items()}
+        self.dataset, self.comparison = dataset, comparison
+        self.primary = STUDY_ARMS[comparison][0]
+        self.data = ClassificationData.generate(seed, dataset)
+        self.tracks: dict[str, DepthTrack] = {}
+        for name in STUDY_ARMS[comparison]:
+            shape, settings = MODEL_SPECS[name]
+            self.tracks[name] = DepthTrack(DenseNetwork(shape, seed, settings), self.data.validation)
         self._shuffle = Random(f"spiral-batches:{seed}")
         self.test_scores: dict[str, Score] | None = None
 
@@ -515,7 +681,7 @@ class DepthExperiment:
             self.test_scores = {name: track.finish(self.data.test) for name, track in self.tracks.items()}
 
     def embeddings(self) -> list[Embedding]:
-        model = self.tracks["deep"].model
+        model = self.tracks[self.primary].model
         points: list[Embedding] = []
         for a, b, target in self.data.validation:
             states = model.activations(a, b)
@@ -525,17 +691,80 @@ class DepthExperiment:
 
     def report(self) -> dict[str, object]:
         return {
-            "benchmark": "spiral-depth-vs-width-v1", "seed": self.seed,
+            "benchmark": ("spiral-depth-vs-width-v1" if (self.dataset, self.comparison) == ("spirals", "depth")
+                          else "matched-classifiers-v1"), "seed": self.seed,
+            "dataset": self.dataset, "comparison": self.comparison, "reference_model": self.primary,
             "epoch_limit": self.epoch_limit, "epochs_completed": self.epoch,
             "split_sizes": {"train": len(self.data.train), "validation": len(self.data.validation), "test": len(self.data.test)},
-            "optimizer": {"name": "Adam", "learning_rate": ADAM_RATE, "betas": ADAM_BETAS,
-                          "epsilon": ADAM_EPSILON, "batch_size": MINIBATCH},
-            "models": {name: {"layers": t.model.widths, "parameters": t.model.parameter_count,
-                              "updates": t.model.updates, "best_epoch": t.best_epoch,
+            **({"optimizer": self.tracks[self.primary].model.settings.optimizer_report()} if self.comparison == "depth" else {}),
+            "models": {name: {**t.model.configuration(), "updates": t.model.updates, "best_epoch": t.best_epoch,
                               "validation_by_epoch": [asdict(score) for score in t.history]}
                        for name, t in self.tracks.items()},
             "test": None if self.test_scores is None else {k: asdict(v) for k, v in self.test_scores.items()},
         }
+
+
+def paired_accuracy_intervals(rows: Sequence[dict[str, Score]]) -> dict[str, dict[str, float]]:
+    """Bootstrap whole seed runs; never resample the arms or test examples independently."""
+    n = len(rows)
+    if n < 2:
+        raise ValueError("Confidence intervals need at least two seed runs.")
+    names = tuple(rows[0])
+    if len(names) < 2 or any(row.keys() != rows[0].keys() for row in rows):
+        raise ValueError("Each seed must supply scores for the same comparison arms.")
+    columns = {name: [100 * row[name].accuracy for row in rows] for name in names}
+    reference = names[0]
+    for other in names[1:]:
+        columns[f"{reference} - {other}"] = [a - b for a, b in zip(columns[reference], columns[other])]
+    draws: dict[str, list[float]] = {name: [] for name in columns}
+    rng = Random(BOOTSTRAP_SEED)
+    for _ in range(BOOTSTRAP_DRAWS):
+        indices = rng.choices(range(n), k=n)
+        for name, scores in columns.items():
+            draws[name].append(fmean(scores[i] for i in indices))
+
+    def percentile(ordered: list[float], q: float) -> float:
+        pos = (len(ordered) - 1) * q
+        i = int(pos)
+        return ordered[i] + (pos - i) * (ordered[i + 1] - ordered[i])
+
+    result: dict[str, dict[str, float]] = {}
+    for name, samples in draws.items():
+        samples.sort()
+        result[name] = {"mean": fmean(columns[name]), "low": percentile(samples, 0.025), "high": percentile(samples, 0.975)}
+    return result
+
+
+def check_seed_count(seeds: int) -> None:
+    if not 2 <= seeds <= 100:
+        raise ValueError("A study needs 2 to 100 distinct consecutive seeds.")
+
+
+def depth_study(first_seed: int, seeds: int, epochs: int, datasets: Sequence[str], comparison: str) -> dict[str, object]:
+    check_seed_count(seeds)
+    if not datasets or len(set(datasets)) != len(datasets) or any(d not in DATASETS for d in datasets):
+        raise ValueError("Specify one or more distinct supported datasets.")
+    studies: dict[str, object] = {}
+    configurations: dict[str, dict[str, object]] = {}
+    for dataset in datasets:
+        results: list[dict[str, Score]] = []
+        by_seed: list[dict[str, object]] = []
+        for seed in range(first_seed, first_seed + seeds):
+            run = DepthExperiment(seed, epochs, dataset, comparison)
+            while run.test_scores is None:
+                run.step()
+            if not configurations:
+                configurations = {k: t.model.configuration() for k, t in run.tracks.items()}
+            results.append(run.test_scores)
+            by_seed.append({"seed": seed, "test": {k: asdict(s) for k, s in run.test_scores.items()},
+                            "best_epochs": {k: t.best_epoch for k, t in run.tracks.items()},
+                            "updates_per_model": run.tracks[run.primary].model.updates})
+        studies[dataset] = {"accuracy_percent": paired_accuracy_intervals(results), "by_seed": by_seed}
+    return {"study": "matched-seed-study-v1", "first_seed": first_seed, "seed_count": seeds, "epochs": epochs,
+            "comparison": comparison, "models": configurations, "datasets": studies,
+            "interval": {"method": "paired percentile bootstrap of seed means", "confidence": 0.95,
+                         "resampling_unit": "seed", "resamples": BOOTSTRAP_DRAWS, "bootstrap_seed": BOOTSTRAP_SEED,
+                         "units": "accuracy percent; reference minus comparator in percentage points"}}
 
 
 def decision_plane(output_row: Sequence[float]) -> list[Point3D]:
@@ -564,11 +793,12 @@ def decision_plane(output_row: Sequence[float]) -> list[Point3D]:
 
 class Visualizer:
     def __init__(self, root: tk.Tk, *, seed: int = 7, budget: int = DEFAULT_BUDGET,
-                 depth_epochs: int = DEFAULT_DEPTH_EPOCHS) -> None:
+                 depth_epochs: int = DEFAULT_DEPTH_EPOCHS, dataset: str = "spirals",
+                 comparison: str = "depth", acquisition: str = "adaptive") -> None:
         self.root = root
         self.manual_network = XorNetwork()
-        self.mission = ExperimentAgent(seed, budget)
-        self.depth = DepthExperiment(seed, depth_epochs)
+        self.mission = ExperimentAgent(seed, budget, acquisition)
+        self.depth = DepthExperiment(seed, depth_epochs, dataset, comparison)
         self.lab: Lab = "model"
         self._embeddings: list[Embedding] = []
         self._plane: list[Point3D] = []
@@ -612,7 +842,7 @@ class Visualizer:
     @property
     def network(self) -> XorNetwork:
         if self.lab == "depth":
-            raise RuntimeError("Depth Lab has two models; use the experiment's deep and shallow tracks.")
+            raise RuntimeError("Depth Lab has multiple models; use the experiment's tracks.")
         return self.mission.agent.model if self.agent_mode else self.manual_network
 
     def _font(self, size: int, weight: str = "normal") -> tuple[str, int, str]:
@@ -672,6 +902,14 @@ class Visualizer:
         value.pack(side="left", padx=(4, 0))
         return value
 
+    def _restart_choice(self, bar: tk.Frame, choices: dict[str, str], selected: str) -> ttk.Combobox:
+        box = ttk.Combobox(bar, state="readonly", width=max(map(len, choices.values())) + 1,
+                           values=tuple(choices.values()))
+        box.current(tuple(choices).index(selected))
+        box.pack(side="left", padx=(5, 0))
+        box.bind("<<ComboboxSelected>>", lambda _: self.reset())
+        return box
+
     def _build(self) -> None:
         outer = tk.Frame(self.root, bg=BG, padx=22, pady=18)
         outer.pack(fill="both", expand=True)
@@ -719,6 +957,13 @@ class Visualizer:
         self.sliders.pack(side="left")
         self.speed_label = self._slider(self.sliders, "Speed", self.speed, 1, 40)
         self.rate_label = self._slider(self.sliders, "Learning rate", self.rate, 0.02, 1.0)
+        self.depth_options = tk.Frame(bar, bg=PANEL)
+        self.agent_options = tk.Frame(bar, bg=PANEL)
+        for options in (self.depth_options, self.agent_options):
+            tk.Label(options, text="Restart with:", bg=PANEL, fg=MUTED, font=self._font(9)).pack(side="left")
+        self.dataset_choice = self._restart_choice(self.depth_options, DATASETS, self.depth.dataset)
+        self.comparison_choice = self._restart_choice(self.depth_options, COMPARISONS, self.depth.comparison)
+        self.acquisition_choice = self._restart_choice(self.agent_options, ACQUISITIONS, self.mission.acquisition)
 
         body = tk.Frame(outer, bg=BG)
         body.pack(fill="both", expand=True, pady=(16, 0))
@@ -782,21 +1027,39 @@ class Visualizer:
 
     def _build_depth_panel(self) -> None:
         panel = self.depth_panel
-        tk.Label(panel, text="DEPTH vs WIDTH", fg=CYAN, bg=PANEL, font=self._font(10, "bold")).pack(anchor="w")
-        models = [f"{name.title()}: " + " \u2192 ".join(map(str, t.model.widths)) for name, t in self.depth.tracks.items()]
-        count = self.depth.tracks["deep"].model.parameter_count
-        tk.Label(panel, text="\n".join(models + [f"{count} parameters each. Same batches."]),
-                 bg=PANEL, fg=TEXT, justify="left", font=self._font(9)).pack(anchor="w", pady=6)
+        self.depth_heading = tk.Label(panel, fg=CYAN, bg=PANEL, font=self._font(10, "bold"))
+        self.depth_heading.pack(anchor="w")
+        self.depth_specs = tk.Label(panel, bg=PANEL, fg=TEXT, justify="left", font=self._font(9), wraplength=238)
+        self.depth_specs.pack(anchor="w", pady=6)
         self.depth_progress = ttk.Progressbar(panel, maximum=self.depth.epoch_limit, style="Budget.Horizontal.TProgressbar")
         self.depth_progress.pack(fill="x")
         self.depth_status = tk.Label(panel, bg=PANEL, fg=TEXT, justify="left", anchor="w", wraplength=238)
         self.depth_status.pack(fill="x", pady=7)
         ttk.Button(panel, text="Save comparison (JSON)", command=self._save_report).pack(side="bottom", fill="x", pady=(6, 0))
+        self.depth_legend = tk.Frame(panel, bg=PANEL)
+        self.depth_legend.pack(side="bottom", anchor="w")
         tk.Label(panel, text="VALIDATION LOSS", bg=PANEL, fg=MUTED, font=self._font(8, "bold")).pack(anchor="w")
         self.depth_chart = tk.Canvas(panel, width=LOSS_WIDTH, height=LOSS_HEIGHT, bg=PANEL, highlightthickness=0)
         self.depth_chart.pack(fill="both", expand=True)
         self.depth_chart.bind("<Configure>", lambda _: self._draw_depth_loss())
-        tk.Label(panel, text="Deep: cyan     Shallow: gold", bg=PANEL, fg=TEXT, font=self._font(8)).pack(anchor="w")
+        self._label_comparison()
+
+    def _label_comparison(self) -> None:
+        run = self.depth
+        self.depth_heading.configure(text=COMPARISONS[run.comparison].upper())
+        if run.comparison == "depth":
+            details = "\n".join(f"{MODEL_NAMES[k]}: " + " \u2192 ".join(map(str, t.model.widths)) for k, t in run.tracks.items())
+        elif run.comparison == "optimizer":
+            details = f"Adam vs SGD, momentum {SGD_MOMENTUM:g}.\nIdentical initial weights; rate {MODEL_RATE:g}."
+        else:
+            config = run.tracks["both"].model.settings
+            details = f"Dropout {config.dropout:.0%}; decay {config.weight_decay:g}.\nCompare neither, each, and both."
+        self.depth_specs.configure(text=f"{details}\n{run.tracks[run.primary].model.parameter_count} parameters each. Same batches.")
+        for widget in self.depth_legend.winfo_children():
+            widget.destroy()
+        for i, (name, color) in enumerate(zip(run.tracks, CURVE_COLORS)):
+            tk.Label(self.depth_legend, text=MODEL_NAMES[name], fg=color, bg=PANEL,
+                     font=self._font(8, "bold")).grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 10))
 
     def _build_mission_panel(self) -> None:
         panel = self.agent_panel
@@ -836,7 +1099,12 @@ class Visualizer:
             tag = "kept" if trial.accepted else "rejected"
             self.journal.insert("end", f"{d.number:02d} / {d.policy.upper()} / {tag.upper()}\n", tag)
             self.journal.insert("end", f"{d.reason}\n+{len(trial.queries)} labels. Validation loss: "
-                                f"{trial.before.loss:.3f} -> {trial.candidate.loss:.3f}.\n\n")
+                                f"{trial.before.loss:.3f} -> {trial.candidate.loss:.3f}.\n")
+            if d.feedback:
+                predicted = sum(item.predicted_error for item in d.feedback)
+                actual = sum(item.mistake for item in d.feedback)
+                self.journal.insert("end", f"Pre-query mistakes: expected {predicted:.1f}, observed {actual}.\n")
+            self.journal.insert("end", "\n")
         self.journal.insert("end", "Start: both policies share the same four corner labels and initial weights.")
         self.journal.configure(state="disabled")
         self.journal.yview_moveto(0)
@@ -868,11 +1136,10 @@ class Visualizer:
             self.depth_title.pack_forget()
             self.xor_views.pack(side="left")
             self.input_controls.pack(side="left", before=self.train_button)
-        if lab == "model":
-            self.sliders.pack(side="left")
-        else:
-            self.sliders.pack_forget()
-        self.root.title("Neural Lab - Depth vs width" if lab == "depth" else "Neural Lab - XOR")
+        for controls in (self.sliders, self.agent_options, self.depth_options):
+            controls.pack_forget()
+        {"model": self.sliders, "agent": self.agent_options, "depth": self.depth_options}[lab].pack(side="left")
+        self.root.title("Neural Lab - Matched experiments" if lab == "depth" else "Neural Lab - XOR")
         self.help_text.configure(text={
             "model": MANUAL_HINT,
             "agent": "Showing the retained model. Surface dots are acquired labels; gold rings mark the latest batch.",
@@ -914,8 +1181,9 @@ class Visualizer:
 
     def _set_run_controls(self, running: bool) -> None:
         done = self._finished()
+        depth_start = "Train both" if len(self.depth.tracks) == 2 else "Train all"
         start, step, reset = {"model": ("\u25b6  Train", "Step", "Reset"), "agent": ("Run agent", "Next decision", "New mission"),
-                              "depth": ("Train both", "Step epoch", "Restart")}[self.lab]
+                              "depth": (depth_start, "Step epoch", "Restart")}[self.lab]
         self.train_button.configure(text="\u275a\u275a  Pause" if running else start, state="disabled" if done else "normal")
         self.step_button.configure(text=step, state="disabled" if running or done else "normal")
         self.reset_button.configure(text=reset)
@@ -945,11 +1213,15 @@ class Visualizer:
 
     def reset(self) -> None:
         if self.lab == "agent":
-            self.mission = ExperimentAgent(self.mission.seed, self.mission.budget)
+            acquisition = tuple(ACQUISITIONS)[self.acquisition_choice.current()]
+            self.mission = ExperimentAgent(self.mission.seed, self.mission.budget, acquisition)
             self._update_journal()
         elif self.lab == "depth":
-            self.depth = DepthExperiment(self.depth.seed, self.depth.epoch_limit)
+            dataset = tuple(DATASETS)[self.dataset_choice.current()]
+            comparison = tuple(COMPARISONS)[self.comparison_choice.current()]
+            self.depth = DepthExperiment(self.depth.seed, self.depth.epoch_limit, dataset, comparison)
             self._depth_probe = None
+            self._label_comparison()
         else:
             self.manual_network = XorNetwork()
             self._sync_controls()
@@ -1058,27 +1330,27 @@ class Visualizer:
 
     def _refresh_depth(self) -> None:
         run = self.depth
-        deep = run.tracks["deep"]
+        primary = run.tracks[run.primary]
         self._embeddings = run.embeddings()
-        self._plane = decision_plane(deep.model.weights[-1][0])
+        self._plane = decision_plane(primary.model.weights[-1][0])
         self._show_probe()
         self._render_3d()
         self._draw_depth_loss()
         self.depth_progress.configure(value=run.epoch)
         status = (f"Epoch {run.epoch}/{run.epoch_limit}   |   Seed {run.seed}\n"
-                  f"Adam updates per model: {deep.model.updates}\n")
+                  f"Updates per model: {primary.model.updates}\n")
         if run.test_scores is None:
             split = "Validation"
             scores = {name: track.history[-1] for name, track in run.tracks.items()}
             status += "Test set sealed until training ends."
         else:
             split, scores = "Test", run.test_scores
-            status += (f"Restored best validation checkpoints:\nDeep epoch {deep.best_epoch}, "
-                       f"shallow epoch {run.tracks['shallow'].best_epoch}.")
+            checkpoints = ", ".join(f"{MODEL_NAMES[n]} {t.best_epoch}" for n, t in run.tracks.items())
+            status += f"Best validation epochs: {checkpoints}."
         self.depth_status.configure(text=status)
-        self._show_score(run.epoch, scores["deep"])
-        self.result.configure(text=f"{split} accuracy    Deep: {scores['deep'].correct}/{scores['deep'].total}"
-                              f"     Shallow: {scores['shallow'].correct}/{scores['shallow'].total}", fg=TEXT)
+        self._show_score(run.epoch, scores[run.primary])
+        values = "    ".join(f"{MODEL_NAMES[n]}: {s.correct}/{s.total}" for n, s in scores.items())
+        self.result.configure(text=f"{split} accuracy    {values}", fg=TEXT)
 
     def _show_probe(self) -> None:
         if self._depth_probe is None:
@@ -1251,7 +1523,7 @@ class Visualizer:
             dot(*raw_xy(p), 3.5, p, "raw-input")
         if selected is not None:
             highlight(*raw_xy(selected), 7.5)
-        for x, title in ((ox, "Raw spiral inputs"), ((split + width) / 2, "Learned 3D representation")):
+        for x, title in ((ox, DATASETS[self.depth.dataset]), ((split + width) / 2, f"{MODEL_NAMES[self.depth.primary]}: learned 3D representation")):
             canvas.create_text(x, 15, text=title, fill=TEXT, font=self._font(10, "bold"), tags="scene")
         legend = "Green outline: output probability = 50%" if self._plane else "No 50% boundary inside the activation cube"
         canvas.create_text((split + width) / 2, height - 12, text=legend,
@@ -1457,8 +1729,8 @@ class Visualizer:
         self._loss_plot(self.loss_canvas, [(self.manual_network.loss_history, CYAN)])
 
     def _draw_depth_loss(self) -> None:
-        self._loss_plot(self.depth_chart, [([s.loss for s in self.depth.tracks[name].history], color)
-                                          for name, color in (("deep", CYAN), ("shallow", AMBER))])
+        self._loss_plot(self.depth_chart, [([s.loss for s in track.history], color)
+                                          for track, color in zip(self.depth.tracks.values(), CURVE_COLORS)])
 
     def _loss_plot(self, canvas: tk.Canvas, series: Sequence[tuple[Sequence[float], str]]) -> None:
         pad = 8
@@ -1500,35 +1772,50 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--benchmark", action="store_true", help="Run the active-learning comparison and print JSON.")
-    modes.add_argument("--depth-benchmark", action="store_true", help="Train the paired spiral classifiers and print JSON.")
+    modes.add_argument("--depth-benchmark", action="store_true", help="Train matched classifiers for one seed and print JSON.")
+    modes.add_argument("--depth-study", action="store_true", help="Run a paired multi-seed study; by default use all datasets.")
     parser.add_argument("--seed", type=int, default=7, help="Seed for data, weights, and sampling.")
+    parser.add_argument("--seeds", type=int, help=f"Consecutive seeds for --depth-study (default {DEFAULT_STUDY_SEEDS}).")
+    parser.add_argument("--dataset", choices=DATASETS, help="Depth Lab dataset (GUI and single-run default: spirals).")
+    parser.add_argument("--comparison", choices=COMPARISONS, help="Depth Lab experiment (default: depth).")
+    parser.add_argument("--acquisition", choices=ACQUISITIONS, help="Strategy for the active-learning agent (default: adaptive).")
     parser.add_argument("--budget", type=int, help=f"Active-learning labels per policy (default {DEFAULT_BUDGET}).")
     parser.add_argument("--epochs", type=int, help=f"Depth Lab training epochs per model (default {DEFAULT_DEPTH_EPOCHS}).")
     args = parser.parse_args(argv)
-    if args.depth_benchmark and args.budget is not None:
-        parser.error("--budget is for the active-learning lab; use --epochs for the depth benchmark.")
-    if args.benchmark and args.epochs is not None:
-        parser.error("--epochs is for Depth Lab; use --budget for the active-learning benchmark.")
+    if (args.depth_benchmark or args.depth_study) and (args.budget is not None or args.acquisition is not None):
+        parser.error("--budget and --acquisition apply to the active-learning lab, not depth experiments.")
+    if args.benchmark and any(x is not None for x in (args.epochs, args.dataset, args.comparison)):
+        parser.error("--epochs, --dataset and --comparison apply to Depth Lab, not --benchmark.")
+    if args.seeds is not None and not args.depth_study:
+        parser.error("--seeds applies only to --depth-study.")
     budget = DEFAULT_BUDGET if args.budget is None else args.budget
     epochs = DEFAULT_DEPTH_EPOCHS if args.epochs is None else args.epochs
+    seeds = DEFAULT_STUDY_SEEDS if args.seeds is None else args.seeds
+    dataset, comparison, acquisition = args.dataset or "spirals", args.comparison or "depth", args.acquisition or "adaptive"
     try:
         check_budget(budget)
         check_epochs(epochs)
+        if args.depth_study:
+            check_seed_count(seeds)
     except ValueError as exc:
         parser.error(str(exc))
-    if args.benchmark:
-        mission = ExperimentAgent(args.seed, budget)
+    if args.depth_study:
+        study = depth_study(args.seed, seeds, epochs, [dataset] if args.dataset else tuple(DATASETS), comparison)
+        print(encode_report(study))
+    elif args.benchmark:
+        mission = ExperimentAgent(args.seed, budget, acquisition)
         while mission.stop_reason is None:
             mission.step()
         print(mission.report_json())
     elif args.depth_benchmark:
-        depth = DepthExperiment(args.seed, epochs)
+        depth = DepthExperiment(args.seed, epochs, dataset, comparison)
         while depth.test_scores is None:
             depth.step()
         print(encode_report(depth.report()))
     else:
         window = tk.Tk()
-        Visualizer(window, seed=args.seed, budget=budget, depth_epochs=epochs)
+        Visualizer(window, seed=args.seed, budget=budget, depth_epochs=epochs, dataset=dataset,
+                   comparison=comparison, acquisition=acquisition)
         window.mainloop()
 
 

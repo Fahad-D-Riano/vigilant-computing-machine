@@ -1,0 +1,1324 @@
+{
+  "study": "matched-seed-study-v1",
+  "first_seed": 7,
+  "seed_count": 20,
+  "epochs": 120,
+  "comparison": "depth",
+  "models": {
+    "deep": {
+      "layers": [
+        2,
+        10,
+        10,
+        3,
+        1
+      ],
+      "parameters": 177,
+      "optimizer": {
+        "learning_rate": 0.01,
+        "batch_size": 16,
+        "name": "Adam",
+        "betas": [
+          0.9,
+          0.999
+        ],
+        "epsilon": 1e-08
+      },
+      "dropout": 0.0,
+      "weight_decay": 0.0
+    },
+    "shallow": {
+      "layers": [
+        2,
+        44,
+        1
+      ],
+      "parameters": 177,
+      "optimizer": {
+        "learning_rate": 0.01,
+        "batch_size": 16,
+        "name": "Adam",
+        "betas": [
+          0.9,
+          0.999
+        ],
+        "epsilon": 1e-08
+      },
+      "dropout": 0.0,
+      "weight_decay": 0.0
+    }
+  },
+  "datasets": {
+    "spirals": {
+      "accuracy_percent": {
+        "deep": {
+          "mean": 99.921875,
+          "low": 99.765625,
+          "high": 100.0
+        },
+        "shallow": {
+          "mean": 98.75,
+          "low": 98.203125,
+          "high": 99.21875
+        },
+        "deep - shallow": {
+          "mean": 1.171875,
+          "low": 0.703125,
+          "high": 1.71875
+        }
+      },
+      "by_seed": [
+        {
+          "seed": 7,
+          "test": {
+            "deep": {
+              "loss": 0.0012284069813634666,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.11200927710988057,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 8,
+          "test": {
+            "deep": {
+              "loss": 0.0007589017705722907,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.0977043408996533,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 9,
+          "test": {
+            "deep": {
+              "loss": 0.0069671777713446155,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.07758100289532904,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 10,
+          "test": {
+            "deep": {
+              "loss": 0.02735202173170698,
+              "correct": 63,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.08778925485513353,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 118,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 11,
+          "test": {
+            "deep": {
+              "loss": 0.0010609373646907527,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.1953606847939041,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 118,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 12,
+          "test": {
+            "deep": {
+              "loss": 0.008607467205942425,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.11429190326742217,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 117,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 13,
+          "test": {
+            "deep": {
+              "loss": 0.0021703940352670835,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.17087267744745466,
+              "correct": 62,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 118,
+            "shallow": 118
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 14,
+          "test": {
+            "deep": {
+              "loss": 0.002476879566080957,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.10976710860370245,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 15,
+          "test": {
+            "deep": {
+              "loss": 0.0010609165119877966,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.09839526490262274,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 119
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 16,
+          "test": {
+            "deep": {
+              "loss": 0.0008924926781193383,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.09695084648109442,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 17,
+          "test": {
+            "deep": {
+              "loss": 0.0037466645557785966,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.19056303816867196,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 18,
+          "test": {
+            "deep": {
+              "loss": 0.013132379454429273,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.07144555155244986,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 118,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 19,
+          "test": {
+            "deep": {
+              "loss": 0.010451071893935328,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.16161827540553092,
+              "correct": 62,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 102,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 20,
+          "test": {
+            "deep": {
+              "loss": 0.011098074994706416,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.09924047453374789,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 55,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 21,
+          "test": {
+            "deep": {
+              "loss": 0.0016087677166779692,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.07737900820231167,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 118
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 22,
+          "test": {
+            "deep": {
+              "loss": 0.004289045816151226,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.08305757732680934,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 23,
+          "test": {
+            "deep": {
+              "loss": 0.0007505701399004833,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.13789602748576532,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 24,
+          "test": {
+            "deep": {
+              "loss": 0.0029880526406814976,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.07975983565032484,
+              "correct": 62,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 25,
+          "test": {
+            "deep": {
+              "loss": 0.0005961627099520206,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.11589463904626114,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 118,
+            "shallow": 119
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 26,
+          "test": {
+            "deep": {
+              "loss": 0.006090428853702451,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.1079845155806641,
+              "correct": 62,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        }
+      ]
+    },
+    "circles": {
+      "accuracy_percent": {
+        "deep": {
+          "mean": 99.921875,
+          "low": 99.765625,
+          "high": 100.0
+        },
+        "shallow": {
+          "mean": 99.84375,
+          "low": 99.609375,
+          "high": 100.0
+        },
+        "deep - shallow": {
+          "mean": 0.078125,
+          "low": -0.15625,
+          "high": 0.3125
+        }
+      },
+      "by_seed": [
+        {
+          "seed": 7,
+          "test": {
+            "deep": {
+              "loss": 0.01570380789577166,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.059229602599872665,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 8,
+          "test": {
+            "deep": {
+              "loss": 0.001898551954369425,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.055135164687639,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 9,
+          "test": {
+            "deep": {
+              "loss": 0.002236911589227492,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.04599998566814053,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 10,
+          "test": {
+            "deep": {
+              "loss": 0.002826773641105922,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.09038983559407343,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 11,
+          "test": {
+            "deep": {
+              "loss": 0.0018255356132421887,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.0498011283693542,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 12,
+          "test": {
+            "deep": {
+              "loss": 0.0032064747313801656,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.040111975747074737,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 13,
+          "test": {
+            "deep": {
+              "loss": 0.0017912387101137127,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.06115605999617476,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 119,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 14,
+          "test": {
+            "deep": {
+              "loss": 0.0036197819989145044,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.044475267326965655,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 115,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 15,
+          "test": {
+            "deep": {
+              "loss": 0.0012422064351468745,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.03625177550616106,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 119
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 16,
+          "test": {
+            "deep": {
+              "loss": 0.0021396889069921514,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.05731341339679938,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 17,
+          "test": {
+            "deep": {
+              "loss": 0.017620851486436617,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.05114034955465431,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 18,
+          "test": {
+            "deep": {
+              "loss": 0.01695925481792464,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.0626897950810893,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 119
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 19,
+          "test": {
+            "deep": {
+              "loss": 0.0036774408801308247,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.061650286399688836,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 20,
+          "test": {
+            "deep": {
+              "loss": 0.04296319331664082,
+              "correct": 63,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.08720306117804773,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 119,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 21,
+          "test": {
+            "deep": {
+              "loss": 0.0027566862616024927,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.05404560294222643,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 22,
+          "test": {
+            "deep": {
+              "loss": 0.0054822290785164285,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.0662241509907447,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 119,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 23,
+          "test": {
+            "deep": {
+              "loss": 0.001791992818960553,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.057365836204732096,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 115,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 24,
+          "test": {
+            "deep": {
+              "loss": 0.0023569434848200637,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.044841934443710964,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 25,
+          "test": {
+            "deep": {
+              "loss": 0.001706837893891789,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.06167907531203513,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 26,
+          "test": {
+            "deep": {
+              "loss": 0.013406296538006592,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.04414220755771772,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 109,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        }
+      ]
+    },
+    "moons": {
+      "accuracy_percent": {
+        "deep": {
+          "mean": 100.0,
+          "low": 100.0,
+          "high": 100.0
+        },
+        "shallow": {
+          "mean": 99.375,
+          "low": 98.828125,
+          "high": 99.765625
+        },
+        "deep - shallow": {
+          "mean": 0.625,
+          "low": 0.234375,
+          "high": 1.171875
+        }
+      },
+      "by_seed": [
+        {
+          "seed": 7,
+          "test": {
+            "deep": {
+              "loss": 0.0010636644364710088,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.043397891109224915,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 117
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 8,
+          "test": {
+            "deep": {
+              "loss": 0.0012980338711824563,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.031121565602524943,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 118,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 9,
+          "test": {
+            "deep": {
+              "loss": 0.0014270535878381893,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.028879839529708514,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 10,
+          "test": {
+            "deep": {
+              "loss": 0.004294597845457808,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.03597824661692438,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 88,
+            "shallow": 119
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 11,
+          "test": {
+            "deep": {
+              "loss": 0.0032723010864556547,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.06591167223575767,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 117,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 12,
+          "test": {
+            "deep": {
+              "loss": 0.010423818437217297,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.048644197133341845,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 13,
+          "test": {
+            "deep": {
+              "loss": 0.00055032562627186,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.024723703313745723,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 14,
+          "test": {
+            "deep": {
+              "loss": 0.025746413069646278,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.03376032042136535,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 116
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 15,
+          "test": {
+            "deep": {
+              "loss": 0.003396928013946898,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.08064714140702156,
+              "correct": 61,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 117,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 16,
+          "test": {
+            "deep": {
+              "loss": 0.0018325864294027753,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.042081825118360644,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 88,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 17,
+          "test": {
+            "deep": {
+              "loss": 0.0011658305906606429,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.04923452389917438,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 118,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 18,
+          "test": {
+            "deep": {
+              "loss": 0.0020495038124743866,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.05940740241944494,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 119,
+            "shallow": 119
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 19,
+          "test": {
+            "deep": {
+              "loss": 0.012669184346665169,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.02854962273768159,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 40,
+            "shallow": 119
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 20,
+          "test": {
+            "deep": {
+              "loss": 0.0034205401056887534,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.030084731307490526,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 118,
+            "shallow": 118
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 21,
+          "test": {
+            "deep": {
+              "loss": 0.0008273753717013701,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.02502928120970056,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 22,
+          "test": {
+            "deep": {
+              "loss": 0.0020340003748816325,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.029066895577440178,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 117,
+            "shallow": 119
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 23,
+          "test": {
+            "deep": {
+              "loss": 0.001351082216678743,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.033937776903348926,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 118,
+            "shallow": 119
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 24,
+          "test": {
+            "deep": {
+              "loss": 0.0033441731957478283,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.03283406819599653,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 25,
+          "test": {
+            "deep": {
+              "loss": 0.0067382548202151345,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.08019505446403452,
+              "correct": 63,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 117,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        },
+        {
+          "seed": 26,
+          "test": {
+            "deep": {
+              "loss": 0.0022783984959658166,
+              "correct": 64,
+              "total": 64
+            },
+            "shallow": {
+              "loss": 0.0401399403008484,
+              "correct": 64,
+              "total": 64
+            }
+          },
+          "best_epochs": {
+            "deep": 120,
+            "shallow": 120
+          },
+          "updates_per_model": 960
+        }
+      ]
+    }
+  },
+  "interval": {
+    "method": "paired percentile bootstrap of seed means",
+    "confidence": 0.95,
+    "resampling_unit": "seed",
+    "resamples": 5000,
+    "bootstrap_seed": 314159,
+    "units": "accuracy percent; reference minus comparator in percentage points"
+  }
+}

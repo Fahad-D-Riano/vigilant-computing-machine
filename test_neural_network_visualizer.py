@@ -1,16 +1,18 @@
 import json
 import tkinter as tk
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from itertools import product
+from math import hypot, tanh
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from neural_network_visualizer import (
     AMBER, DEFAULT_CAMERA, SAMPLES, DenseNetwork, DepthExperiment, ExperimentAgent, MissionData,
-    Score, SpiralData, Visualizer, XorNetwork, decision_plane, main,
+    ClassificationData, Score, TrainingSettings, Visualizer, XorNetwork, decision_plane, main,
+    paired_accuracy_intervals, sigmoid,
 )
 
 
@@ -31,6 +33,48 @@ class LearningTests(unittest.TestCase):
 
 
 class ExperimentTests(unittest.TestCase):
+    def test_learned_queries_use_only_paid_pretraining_mistakes(self):
+        run = ExperimentAgent(seed=7, budget=13, acquisition="learned")
+        initial = run.agent.model
+        first = run.step()
+        self.assertEqual(first.policy, "coverage")
+        self.assertEqual(len(first.feedback), len(first.agent.queries))
+        for (a, b, label), item in zip(first.agent.queries, first.feedback):
+            self.assertEqual(item.predicted_error, 0.5)
+            self.assertEqual(item.mistake, (initial.forward(a, b)[1] >= 0.5) != label)
+        next_round = run.step()
+        self.assertEqual(next_round.policy, "learned")
+        self.assertEqual(len(next_round.feedback), 3)
+        self.assertTrue(any(f.predicted_error != 0.5 for f in next_round.feedback))
+        self.assertEqual(run.report()["ranker"]["observations"], 9)
+        self.assertEqual(len(run.baseline.labels), len(run.agent.labels))
+
+    def test_learning_opposite_error_patterns_changes_the_next_queries(self):
+        runs = [ExperimentAgent(seed=7, acquisition="learned") for _ in range(2)]
+        for run, reverse in zip(runs, (False, True)):
+            run.step()
+            ranker = run.ranker
+            assert ranker is not None
+            for _ in range(20):
+                for x in (0.0, 1.0):
+                    context = ranker.describe((x, 0.5), 0.5, 0.2)
+                    ranker.observe(context, bool(x) != reverse)
+        high, low = (run.step().agent.queries[0][0] for run in runs)
+        self.assertGreater(high - low, 0.4)
+
+    def test_changing_test_labels_cannot_teach_the_acquisition_model(self):
+        run = ExperimentAgent(seed=7, budget=13, acquisition="learned")
+        inverted = tuple((x, y, 1-label) for x, y, label in run.data.test)
+        with patch.object(MissionData, "generate", return_value=replace(run.data, test=inverted)):
+            other = ExperimentAgent(seed=7, budget=13, acquisition="learned")
+        for mission in (run, other):
+            while mission.stop_reason is None:
+                mission.step()
+        self.assertEqual(run.decisions, other.decisions)
+        self.assertEqual(run.report()["ranker"], other.report()["ranker"])
+        assert run.test_scores is not None and other.test_scores is not None
+        self.assertEqual(run.test_scores["agent"].correct + other.test_scores["agent"].correct, len(run.data.test))
+
     def test_partial_final_batch_is_charged_equally_and_uses_only_pool_labels(self):
         mission = ExperimentAgent(seed=7, budget=13)
         pool = set(mission.data.pool)
@@ -136,15 +180,104 @@ class DepthTests(unittest.TestCase):
         self.assertAlmostEqual(row[0], 0.01670058, places=7)
         self.assertEqual(model.updates, 2)
 
-    def test_both_optimizers_receive_the_identical_training_batches_in_order(self):
-        run = DepthExperiment(seed=11, epochs=1)
-        deep, shallow = (track.model for track in run.tracks.values())
-        with patch.object(deep, "train_batch", wraps=deep.train_batch) as d, \
-                patch.object(shallow, "train_batch", wraps=shallow.train_batch) as s:
-            run.step()
-        self.assertEqual(d.call_args_list, s.call_args_list)
-        seen = [point for call in d.call_args_list for point in call.args[0]]
-        self.assertCountEqual(seen, run.data.train)
+    def test_all_comparisons_reuse_identical_batches_and_parameter_budgets(self):
+        for comparison in ("depth", "optimizer", "regularization"):
+            with self.subTest(comparison=comparison), ExitStack() as stack:
+                run = DepthExperiment(seed=11, epochs=1, comparison=comparison)
+                models = [track.model for track in run.tracks.values()]
+                if comparison != "depth":
+                    self.assertTrue(all(m.weights == models[0].weights for m in models))
+                spies = [stack.enter_context(patch.object(m, "train_batch", wraps=m.train_batch)) for m in models]
+                run.step()
+                for spy, model in zip(spies, models):
+                    self.assertEqual(spy.call_args_list, spies[0].call_args_list)
+                    self.assertEqual(model.parameter_count, models[0].parameter_count)
+                    self.assertEqual(model.updates, len(run.data.train) // 16)
+                seen = [point for call in spies[0].call_args_list for point in call.args[0]]
+                self.assertCountEqual(seen, run.data.train)
+
+    def test_circles_and_moons_are_replayable_balanced_and_disjoint(self):
+        for dataset in ("circles", "moons"):
+            with self.subTest(dataset=dataset):
+                data = ClassificationData.generate(11, dataset)
+                self.assertEqual(data, ClassificationData.generate(11, dataset))
+                points = data.train + data.validation + data.test
+                self.assertEqual(len({(x, y) for x, y, _ in points}), len(points))
+                for split in (data.train, data.validation, data.test):
+                    self.assertEqual(sum(label for _, _, label in split), len(split) // 2)
+                if dataset == "circles":
+                    self.assertTrue(all((hypot(x, y) > 0.65) == label for x, y, label in points))
+                else:
+                    upper = [y for _, y, label in points if label == 0]
+                    lower = [y for _, y, label in points if label == 1]
+                    self.assertGreater(sum(upper) / len(upper) - sum(lower) / len(lower), 0.35)
+
+    def test_momentum_sgd_and_decoupled_weight_decay(self):
+        model = DenseNetwork((2, 1), seed=1, settings=TrainingSettings(optimizer="momentum"))
+        row = model.weights[0][0]
+        row[:] = [0.0, 0.0, 0.0]
+        model.train_batch(((1, -2, 1),))
+        self.assertAlmostEqual(row[0], 0.005)
+        model.train_batch(((0, 0, 1),))
+        self.assertAlmostEqual(row[0], 0.0095)
+        for optimizer in ("adam", "momentum"):
+            base, decay = [DenseNetwork((2, 1), 8, TrainingSettings(optimizer=optimizer, weight_decay=d))
+                           for d in (0.0, 0.2)]
+            for m in (base, decay):
+                m.weights[0][0][:] = [1.0, -2.0, 0.4]
+                m.train_batch(((0, 0, 0),))
+            self.assertAlmostEqual(decay.weights[0][0][0], 0.998)
+            self.assertAlmostEqual(decay.weights[0][0][1], -1.996)
+            self.assertEqual(decay.weights[0][0][-1], base.weights[0][0][-1])
+
+    def test_inverted_dropout_masks_forward_and_backward_but_never_inference(self):
+        model = DenseNetwork((2, 2, 1), 3, TrainingSettings(dropout=0.5))
+        before = model.activations(1, 0)
+        with patch.object(model.mask_rng, "random", side_effect=[0.1, 0.9]):
+            self.assertEqual(model.activations(1, 0), before)
+            first, output = model.gradients(((1, 0, 1),))
+        self.assertEqual(first[0], [0, 0, 0])
+        self.assertEqual(output[0][0], 0)
+        h = tanh(model.weights[0][1][0] + model.weights[0][1][-1])
+        w = model.weights[1][0][1]
+        delta = sigmoid(w * 2 * h + model.weights[1][0][-1]) - 1
+        self.assertAlmostEqual(output[0][1], delta * 2 * h)
+        self.assertAlmostEqual(first[1][0], delta * w * 2 * (1 - h*h))
+
+    def test_seed_intervals_keep_model_scores_paired(self):
+        rows = [{"deep": Score(0, n + 4, 16), "shallow": Score(0, n, 16)} for n in (1, 4, 8, 12)]
+        intervals = paired_accuracy_intervals(rows)
+        self.assertEqual(intervals["deep - shallow"], {"mean": 25.0, "low": 25.0, "high": 25.0})
+        self.assertLess(intervals["deep"]["low"], intervals["deep"]["mean"])
+        self.assertGreater(intervals["deep"]["high"], intervals["deep"]["mean"])
+        self.assertEqual(intervals, paired_accuracy_intervals(rows))
+        with self.assertRaises(ValueError):
+            paired_accuracy_intervals(rows[:1])
+
+    def test_study_cli_replays_each_seed_and_reports_held_out_scores(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            main(["--depth-study", "--dataset", "moons", "--comparison", "optimizer", "--seed", "8",
+                  "--seeds", "3", "--epochs", "2"])
+        report = json.loads(output.getvalue())["datasets"]["moons"]
+        rows = report["by_seed"]
+        self.assertEqual([r["seed"] for r in rows], [8, 9, 10])
+        self.assertIn("adam - momentum", report["accuracy_percent"])
+        direct = DepthExperiment(9, 2, "moons", "optimizer")
+        direct.step()
+        direct.step()
+        self.assertEqual(rows[1]["test"], direct.report()["test"])
+
+    def test_cli_rejects_insufficient_seeds_and_options_for_the_wrong_lab(self):
+        for argv, message in ((["--depth-study", "--seeds", "1"], "2 to 100"),
+                              (["--depth-benchmark", "--seeds", "3"], "only to --depth-study"),
+                              (["--benchmark", "--dataset", "moons"], "not --benchmark"),
+                              (["--depth-study", "--acquisition", "learned"], "not depth experiments")):
+            err = StringIO()
+            with self.subTest(argv=argv), redirect_stderr(err), self.assertRaises(SystemExit) as exc:
+                main(argv)
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn(message, err.getvalue())
 
     def test_equal_budgets_validation_checkpoint_selection_and_sealed_test_set(self):
         original = DepthExperiment(seed=7, epochs=4)
@@ -153,7 +286,7 @@ class DepthTests(unittest.TestCase):
         for a, b in ((0, 1), (1, 2), (0, 2)):
             self.assertTrue(splits[a].isdisjoint(splits[b]))
         inverted = tuple((a, b, 1 - y) for a, b, y in data.test)
-        with patch.object(SpiralData, "generate", return_value=replace(data, test=inverted)):
+        with patch.object(ClassificationData, "generate", return_value=replace(data, test=inverted)):
             altered = DepthExperiment(seed=7, epochs=4)
         for run in (original, altered):
             for _ in range(run.epoch_limit):
@@ -215,6 +348,31 @@ class VisualizerTests(unittest.TestCase):
         self.root.attributes("-alpha", 0)
         self.root.deiconify()
         self.root.update()
+
+    def test_gui_switches_studies_and_plots_each_regularization_arm(self):
+        self.show_window()
+        app = self.app
+        app.tabs.select(app.depth_panel)
+        self.root.update()
+        app.dataset_choice.current(1)
+        app.dataset_choice.event_generate("<<ComboboxSelected>>")
+        app.comparison_choice.current(2)
+        app.comparison_choice.event_generate("<<ComboboxSelected>>")
+        self.root.update()
+        self.assertEqual((app.depth.dataset, app.depth.comparison), ("circles", "regularization"))
+        app.step_button.invoke()
+        curves = [i for i in app.depth_chart.find_all() if app.depth_chart.type(i) == "line"
+                  and not app.depth_chart.itemcget(i, "dash")]
+        self.assertEqual(len(curves), 4)
+        self.assertEqual(set(app.depth.tracks), {"plain", "dropout", "decay", "both"})
+        app.tabs.select(app.agent_panel)
+        self.root.update()
+        app.acquisition_choice.current(1)
+        app.acquisition_choice.event_generate("<<ComboboxSelected>>")
+        app.step_button.invoke()
+        app.step_button.invoke()
+        self.assertEqual(app.mission.decisions[-1].policy, "learned")
+        self.assertIn("mistake", app.journal.get("1.0", "end").lower())
 
     def test_switching_inputs_updates_the_diagram_and_prediction_without_training(self):
         for index, (a, b) in enumerate(product((0, 1), repeat=2)):

@@ -1,10 +1,10 @@
 # Neural Lab: deep representations and active learning in 3D
 
 [neural_network_visualizer.py](./neural_network_visualizer.py) is a standalone
-Python app with two controlled experiments. **Depth Lab** asks whether depth
-helps when the parameter and optimizer-update budgets are fixed. **Experiment
-agent** asks which points a model should label when labels are scarce. **Model**
-is the original manual XOR sandbox.
+Python app with two experiment labs. **Depth Lab** compares depth, optimizers,
+and regularization on three synthetic datasets under matched training budgets.
+**Experiment agent** compares label-acquisition strategies against random
+sampling. **Model** is the original manual XOR sandbox.
 
 ## Run it
 
@@ -22,7 +22,9 @@ See [CHANGELOG.md](./CHANGELOG.md) for the version history.
 
 ## Depth Lab: can a network untangle two spirals?
 
-Open **Depth Lab** and click **Train both**. The left plot shows the original
+Open **Depth Lab** and click **Train both** for the original spiral comparison.
+Use **Restart with** to change the dataset or comparison; this starts a fresh
+run in the current lab only. Save a run first if you want to keep it. The left plot shows the original
 coordinates of 64 validation points. The right plot shows the **same points** in
 the coordinate system learned by the deep model: each axis is one activation in
 its final three-neuron hidden layer. Rotate it by dragging. Point colors are true
@@ -62,11 +64,78 @@ optimizer settings, update counts, per-epoch validation scores, selected
 checkpoints (epoch indices), and final test scores. A mid-run GUI export leaves
 `test` null. Use `--epochs` (1 to 500) with or without the benchmark flag.
 
-**Measured results:** on seed 7 the deep model classified **64/64** test points
-correctly versus **63/64** for the shallow control. Across seeds
-`7, 11, 19, 23, 31` at the default budget the totals were **319/320** versus
-**315/320** (three wins and two ties on accuracy). This is evidence for a small
-synthetic task, not a claim that deeper networks always win.
+### More datasets and a 20-seed depth study
+
+The dataset selector offers **Spirals** (intertwined noisy arms), **Concentric
+circles** (two noisy rings), and **Two moons** (two offset noisy semicircles).
+Each generator produces balanced, independently seeded train/validation/test
+splits of 128/64/64. Every arm in one run gets the **same examples in the same
+order**. In the 3D view, the title identifies which arm supplies the embedding;
+the chart shows every arm's validation loss.
+
+We ran **20 paired seeds per dataset** (7 through 26), **120 epochs**, **177
+parameters per model**, and **960 updates per model**. The last column subtracts
+shallow test accuracy from deep test accuracy *within each seed* before
+averaging. Intervals in brackets are 95% confidence intervals.
+
+| Dataset | Deep accuracy, % | Shallow accuracy, % | Paired gap, percentage points |
+| --- | ---: | ---: | ---: |
+| Spirals | 99.92 [99.77, 100.00] | 98.75 [98.20, 99.22] | +1.172 [+0.703, +1.719] |
+| Concentric circles | 99.92 [99.77, 100.00] | 99.84 [99.61, 100.00] | +0.078 [-0.156, +0.313] |
+| Two moons | 100.00 [100.00, 100.00] | 99.38 [98.83, 99.77] | +0.625 [+0.234, +1.172] |
+
+Depth helped on spirals and moons under this budget. On circles, the interval
+includes zero. We used a paired percentile bootstrap: 5,000 resamples of the
+20 **whole seed runs** with replacement, bootstrap seed 314159, and linearly
+interpolated 2.5th/97.5th percentiles. Seeds vary both the data and the model
+initialization. These are pointwise intervals, not a guarantee about other data
+or a multiple-comparison adjustment. A 100%-to-100% bootstrap interval on moons
+means no deep-model errors occurred in these runs, not that future errors are impossible.
+
+[Raw test scores, checkpoints, and intervals](./depth_study_20_seeds.json) |
+Reproduce the full report (standard output is JSON):
+
+```shell
+python neural_network_visualizer.py --depth-study --seed 7 --seeds 20 --epochs 120
+```
+
+`--depth-study` defaults to all three datasets; use `--dataset spirals`,
+`circles`, or `moons` to restrict it. `--seeds` accepts 2 to 100 consecutive
+seeds, starting at `--seed`. `--comparison` also works with multi-seed studies.
+
+### Optimizers and regularization
+
+| Comparison selector | What changes | What stays fixed |
+| --- | --- | --- |
+| **Optimizer** | Bias-corrected Adam vs. SGD with momentum 0.9 | Deep architecture, initial weights, batches, epochs, and nominal learning rate 0.01 |
+| **Regularization** | Neither, 15% dropout only, weight decay 0.02 only, or both | Same deep architecture, initial weights, Adam settings, batches, and update count |
+
+Click **Train all** in Regularization to watch all four validation curves on one
+scale. Inverted dropout masks hidden activations during training only; evaluation
+always uses the full network. The two dropout arms use the same mask sequence.
+Decoupled decay multiplies **weights, not biases**, by `1 - learning_rate * decay`
+before the optimizer update (AdamW when used with Adam).
+
+**Measured example:** spirals, seed 7, 960 updates each. The table shows
+validation cross-entropy at specific epochs; the test score uses the checkpoint
+with the lowest validation loss, not necessarily the final epoch.
+
+| Arm | Epoch 30 | Epoch 60 | Epoch 120 | Test correct |
+| --- | ---: | ---: | ---: | ---: |
+| Adam, no regularization | 0.1434 | 0.0165 | 0.0011 | 64/64 |
+| SGD + momentum | 0.5862 | 0.5814 | 0.3129 | 61/64 |
+| Adam + dropout | 0.5815 | 0.4419 | 0.2301 | 62/64 |
+| AdamW (decay only) | 0.1481 | 0.0189 | 0.0020 | 64/64 |
+| AdamW + dropout | 0.5826 | 0.4750 | 0.2431 | 62/64 |
+
+Dropout slowed convergence here; regularization is not automatically beneficial.
+The optimizer comparison fixes the learning rate rather than tuning each
+optimizer separately. To reproduce the two comparisons:
+
+```shell
+python neural_network_visualizer.py --depth-benchmark --dataset spirals --comparison optimizer --seed 7
+python neural_network_visualizer.py --depth-benchmark --dataset spirals --comparison regularization --seed 7
+```
 
 **Resume bullet:** Implemented and gradient-checked a deep neural network and
 mini-batch Adam optimizer from scratch in Python; visualized its learned 3D
@@ -91,9 +160,9 @@ budgets with validation checkpointing and held-out evaluation.
 
 ## What makes it an agent
 
-This is a **rule-based active-learning agent**, not an LLM or a chatbot. It
-has a goal, a finite budget, two acquisition actions, and a memory of the
-outcome of each experiment:
+The default strategy is a **rule-based active-learning agent**, not an LLM or a
+chatbot. It has a goal, a finite budget, and a memory of each experiment's
+outcome. The learned alternative below replaces the query-selection rule.
 
 - **Plan:** start by covering gaps. After a successful round, favor points
   where the model is uncertain. After a rejection or a relative validation-loss
@@ -113,6 +182,33 @@ outcome of each experiment:
 The interior data are a seeded, jittered 16-by-16 grid. Each quadrant contributes
 32 pool points, 16 validation points, and 16 test points; none of those points
 are the four starting corners.
+
+### Learned acquisition: predict the classifier's next mistake
+
+In **Experiment agent**, choose **Restart with → Learned mistake predictor**.
+The first batch uses coverage. For every purchased label, the agent compares
+the true label to the incumbent's prediction **made before that batch was
+labeled**. An online logistic regressor learns that mistake indicator from six
+features: intercept, uncertainty, signed class probability, distance to known
+labels, and the two coordinates. Neither validation/test labels nor unpurchased
+pool labels train this regressor.
+
+Subsequent batches favor predicted mistakes, downweight nearby duplicates, and
+reserve their last pick for exploration when the batch has at least two points.
+The journal shows expected vs. observed mistakes; JSON records the pre-query
+error estimate and observed outcome in query order, plus the final learned
+weights and observation count. The label budget, random control, checkpoint
+rule, and stopping criteria are unchanged.
+
+```shell
+python neural_network_visualizer.py --benchmark --acquisition learned --seed 7 --budget 40
+```
+
+On seed 7 this strategy scored **53/64**, versus **57/64** for random sampling.
+Across seeds 7-26 with 40 labels each, learned minus random averaged **+0.31
+percentage points** (paired 95% bootstrap interval **[-1.88, +2.42]**; nine
+wins, three ties, eight losses). It learns a ranking, but these runs do not
+establish that it beats random sampling.
 
 ### Reproduce a run without opening a window
 
@@ -173,11 +269,11 @@ checks from this folder:
 python -m unittest -v test_neural_network_visualizer
 ```
 
-Tests check numerical gradients across layers, Adam updates, the learned readout
-plane, spiral learning, paired checkpoint selection, XOR learning, label
-accounting, and holdout isolation. GUI checks exercise the views and switching
-between labs without mixing their training state; they skip when Tk is
-installed but no display is available.
+Tests check numerical gradients, optimizer updates, dropout masks, bias-exempt
+decay, matched batches, disjoint splits, paired intervals, and isolation of the
+learned query policy from test labels. GUI checks exercise the comparisons,
+curves, point inspection, and switching labs without mixing training state;
+they skip when Tk is installed but no display is available.
 
 ## Development timeline
 
@@ -200,11 +296,7 @@ below is the actual order; the [changelog](./CHANGELOG.md) has the details.
    backpropagation and Adam, a matched-budget depth-versus-width comparison, and
    a 3D view of learned features (21 tests).
 
-## Roadmap (planned, not implemented)
-
-- Run the depth comparison across more seeds and report confidence intervals.
-- Add more datasets, such as concentric circles and two moons.
-- Compare optimizers (SGD with momentum versus Adam) under the same budget.
-- Add dropout and weight decay, and show their effect on the validation curve.
-- Add a learned acquisition strategy to the active-learning agent.
+7. **Controlled studies (unreleased):** added circles and moons, matched
+   optimizer and regularization comparisons, a learned acquisition strategy,
+   and a 20-seed depth study with paired confidence intervals.
 
