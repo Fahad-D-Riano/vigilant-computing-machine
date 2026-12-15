@@ -277,9 +277,7 @@ they skip when Tk is installed but no display is available.
 
 ## Development timeline
 
-This project was built iteratively in a single working session on
-2026-12-15 with an AI coding assistant (GitHub Copilot). The order of work
-below is the actual order; the [changelog](./CHANGELOG.md) has the details.
+The order of work below is the actual order; the [changelog](./CHANGELOG.md) has the details.
 
 1. **XOR visualizer (0.1.0):** a Tkinter app where a 2-3-1 network learns XOR
    by backpropagation. Three tests passed at this point.
