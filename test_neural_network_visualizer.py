@@ -8,7 +8,10 @@ from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from neural_network_visualizer import DEFAULT_CAMERA, SAMPLES, ExperimentAgent, MissionData, Visualizer, XorNetwork, main
+from neural_network_visualizer import (
+    AMBER, DEFAULT_CAMERA, SAMPLES, DenseNetwork, DepthExperiment, ExperimentAgent, MissionData,
+    Score, SpiralData, Visualizer, XorNetwork, decision_plane, main,
+)
 
 
 class LearningTests(unittest.TestCase):
@@ -104,6 +107,98 @@ class ExperimentTests(unittest.TestCase):
             self.assertEqual(score.correct + inverted[policy].correct, score.total)
 
 
+class DepthTests(unittest.TestCase):
+    def test_backprop_matches_numerical_gradients_for_every_weight_and_bias(self):
+        model = DenseNetwork((2, 3, 2, 3, 1), seed=5)
+        batch = ((-0.7, 0.1, 0), (0.4, -0.5, 1), (0.2, 0.9, 1))
+        gradients = model.gradients(batch)
+        epsilon = 1e-5
+        for layer, derivatives in zip(model.weights, gradients):
+            for row, gradient in zip(layer, derivatives):
+                for i, analytical in enumerate(gradient):
+                    weight = row[i]
+                    row[i] = weight + epsilon
+                    above = model.metrics(batch)[0]
+                    row[i] = weight - epsilon
+                    below = model.metrics(batch)[0]
+                    row[i] = weight
+                    self.assertAlmostEqual(analytical, (above - below) / (2 * epsilon), delta=1e-7)
+
+    def test_adam_retains_momentum_when_the_next_gradient_is_zero(self):
+        model = DenseNetwork((2, 1), seed=1)
+        row = model.weights[0][0]
+        row[:] = [0.0, 0.0, 0.0]
+        model.train_batch(((1, -2, 1),))
+        first = row[0]
+        self.assertAlmostEqual(first, 0.01, places=7)
+        self.assertAlmostEqual(row[1], -first, places=7)
+        model.train_batch(((0, 0, 1),))
+        self.assertAlmostEqual(row[0], 0.01670058, places=7)
+        self.assertEqual(model.updates, 2)
+
+    def test_both_optimizers_receive_the_identical_training_batches_in_order(self):
+        run = DepthExperiment(seed=11, epochs=1)
+        deep, shallow = (track.model for track in run.tracks.values())
+        with patch.object(deep, "train_batch", wraps=deep.train_batch) as d, \
+                patch.object(shallow, "train_batch", wraps=shallow.train_batch) as s:
+            run.step()
+        self.assertEqual(d.call_args_list, s.call_args_list)
+        seen = [point for call in d.call_args_list for point in call.args[0]]
+        self.assertCountEqual(seen, run.data.train)
+
+    def test_equal_budgets_validation_checkpoint_selection_and_sealed_test_set(self):
+        original = DepthExperiment(seed=7, epochs=4)
+        data = original.data
+        splits = [{(a, b) for a, b, _ in split} for split in (data.train, data.validation, data.test)]
+        for a, b in ((0, 1), (1, 2), (0, 2)):
+            self.assertTrue(splits[a].isdisjoint(splits[b]))
+        inverted = tuple((a, b, 1 - y) for a, b, y in data.test)
+        with patch.object(SpiralData, "generate", return_value=replace(data, test=inverted)):
+            altered = DepthExperiment(seed=7, epochs=4)
+        for run in (original, altered):
+            for _ in range(run.epoch_limit):
+                self.assertIsNone(run.test_scores)
+                run.step()
+            deep, shallow = (track.model for track in run.tracks.values())
+            self.assertEqual(deep.parameter_count, shallow.parameter_count)
+            self.assertEqual(deep.updates, shallow.updates)
+            self.assertEqual(deep.updates, 4 * len(data.train) // 16)
+            for track in run.tracks.values():
+                self.assertLess(track.best_epoch, run.epoch)
+                best = min(track.history, key=lambda score: score.loss)
+                self.assertEqual(Score.measure(track.model, data.validation), best)
+                self.assertEqual(track.history[track.best_epoch], best)
+            with self.assertRaises(RuntimeError):
+                run.step()
+        scores, flipped = original.test_scores, altered.test_scores
+        assert scores is not None and flipped is not None
+        for name in scores:
+            self.assertEqual(original.tracks[name].history, altered.tracks[name].history)
+            self.assertEqual(scores[name].correct + flipped[name].correct, len(data.test))
+
+    def test_displayed_plane_is_the_learned_class_boundary_inside_the_activation_cube(self):
+        for row in ([1.2, -0.8, 0.4, -0.3], [0.0, 2.0, 0.0, 0.5]):
+            vertices = decision_plane(row)
+            self.assertGreaterEqual(len(vertices), 3)
+            for point in vertices:
+                self.assertAlmostEqual(sum(x * w for x, w in zip(point, row)) + row[-1], 0.0)
+                self.assertLessEqual(max(map(abs, point)), 1.0)
+        self.assertFalse(decision_plane([1.0, 0.0, 0.0, 2.0]))
+
+    def test_depth_benchmark_learns_the_spiral_and_reports_unseen_results(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            main(["--depth-benchmark", "--seed", "7", "--epochs", "25"])
+        report = json.loads(output.getvalue())
+        history = report["models"]["deep"]["validation_by_epoch"]
+        self.assertEqual(len(history), 26)
+        best = history[report["models"]["deep"]["best_epoch"]]
+        self.assertLess(best["loss"], 0.55 * history[0]["loss"])
+        self.assertGreaterEqual(best["correct"] / best["total"], 0.80)
+        for name in ("deep", "shallow"):
+            self.assertEqual(report["test"][name]["total"], report["split_sizes"]["test"])
+
+
 class VisualizerTests(unittest.TestCase):
     def setUp(self):
         try:
@@ -113,7 +208,7 @@ class VisualizerTests(unittest.TestCase):
                 raise
             self.skipTest(f"GUI test requires a desktop display: {exc}")
         self.root.withdraw()
-        self.app = Visualizer(self.root)
+        self.app = Visualizer(self.root, depth_epochs=2)
         self.addCleanup(self.app.close)
 
     def show_window(self):
@@ -258,6 +353,50 @@ class VisualizerTests(unittest.TestCase):
         x, y, size = self.app.heat_bounds
         self.assertLessEqual(x + size, self.app.heat.winfo_width())
         self.assertLessEqual(y + size, self.app.heat.winfo_height())
+
+    def test_depth_lab_plots_real_embeddings_and_returns_to_the_manual_model(self):
+        self.show_window()
+        self.app.autorotate.set(False)
+        manual = self.app.network
+        self.app.tabs.select(self.app.depth_panel)
+        self.root.update()
+        canvas = self.app.canvas
+
+        def coords(tag: str) -> list[list[float]]:
+            return [canvas.coords(item) for item in canvas.find_withtag(tag)]
+
+        inputs, hidden = coords("raw-input"), coords("embedding")
+        self.app.step_button.invoke()
+        run = self.app.depth
+        count = len(run.data.validation)
+        self.assertEqual(len(inputs), count)
+        self.assertEqual(len(hidden), count)
+        self.assertEqual(inputs, coords("raw-input"))
+        self.assertNotEqual(hidden, coords("embedding"))
+        errors = sum(canvas.itemcget(item, "outline") == AMBER for item in canvas.find_withtag("embedding"))
+        self.assertEqual(errors, count - run.tracks["deep"].history[-1].correct)
+        x0, y0, x1, y1 = inputs[-1]
+        canvas.event_generate("<ButtonPress-1>", x=round((x0 + x1) / 2), y=round((y0 + y1) / 2))
+        canvas.event_generate("<ButtonRelease-1>")
+        self.assertEqual(len(canvas.find_withtag("probe-ring")), 2)
+        a, b, target = run.data.validation[-1]
+        values = run.tracks["deep"].model.activations(a, b)[-2]
+        probe = self.app.help_text.cget("text")
+        self.assertIn(f"Point {count}  |  class {target}", probe)
+        self.assertIn(", ".join(f"{h:+.3f}" for h in values), probe)
+        self.assertFalse(self.app.choice.winfo_ismapped())
+        self.assertIsNone(run.test_scores)
+        self.app.train_button.invoke()
+        self.assertIsNotNone(run.test_scores)
+        self.assertTrue(self.app.train_button.instate(["disabled"]))
+        self.assertIn("Test", self.app.result.cget("text"))
+        self.app.reset_button.invoke()
+        self.assertEqual(self.app.depth.epoch, 0)
+        self.app.tabs.select(self.app.model_panel)
+        self.root.update()
+        self.assertIs(self.app.network, manual)
+        self.assertEqual(manual.epoch, 0)
+        self.assertTrue(self.app.choice.winfo_ismapped())
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-"""Neural Lab: a 3D neural network and a local, budgeted active-learning agent."""
+"""Neural Lab: visual experiments in active learning and deep representation learning."""
 
 from __future__ import annotations
 
@@ -8,17 +8,21 @@ import tkinter as tk
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
-from math import cos, exp, hypot, log, pi, sin, tanh
+from math import atan2, cos, exp, hypot, log, log1p, pi, sin, sqrt, tanh
+from operator import mul
 from pathlib import Path
 from random import Random
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
-from typing import Callable, NamedTuple
+from typing import Callable, Literal, NamedTuple
 
 
 Point = tuple[float, float]
+Point3D = tuple[float, float, float]
 Sample = tuple[float, float, int]
+Weights = list[list[list[float]]]
+Lab = Literal["model", "agent", "depth"]
 DrawPart = tuple[float, Callable[..., None], tuple[object, ...]]
 SAMPLES = ((0, 0, 0), (0, 1, 1), (1, 0, 1), (1, 1, 0))
 LEARNING_RATE = 0.25
@@ -29,7 +33,15 @@ BATCH_SIZE = 6
 WARMUP_EPOCHS = 32
 TRIAL_EPOCHS = 24
 VALIDATION_GOAL = 0.95
-MANUAL_HINT = "Choose an input pair for its forward pass, or open Experiment agent for a label-budget mission."
+MANUAL_HINT = "Explore an input pair, open Experiment agent to acquire labels, or try Depth Lab to train on spirals."
+DEPTH_HINT = "Click a raw point to inspect it in both views. Pink: class 0. Cyan: class 1. Gold ring: incorrect prediction."
+RAW_PANEL_FRACTION = 0.34
+DEFAULT_DEPTH_EPOCHS = 120
+MINIBATCH = 16
+ADAM_RATE = 0.01
+ADAM_BETAS = (0.9, 0.999)
+ADAM_EPSILON = 1e-8
+DEPTH_SHAPES: dict[str, tuple[int, ...]] = {"deep": (2, 10, 10, 3, 1), "shallow": (2, 44, 1)}
 
 BG = "#080b14"
 PANEL = "#111827"
@@ -177,7 +189,7 @@ class Score:
     total: int
 
     @classmethod
-    def measure(cls, model: XorNetwork, samples: Sequence[Sample]) -> "Score":
+    def measure(cls, model: XorNetwork | DenseNetwork, samples: Sequence[Sample]) -> "Score":
         loss, correct = model.metrics(samples)
         return cls(loss, correct, len(samples))
 
@@ -328,15 +340,239 @@ class ExperimentAgent:
         }
 
     def report_json(self) -> str:
-        return json.dumps(self.report(), indent=2, allow_nan=False)
+        return encode_report(self.report())
+
+
+def encode_report(report: dict[str, object]) -> str:
+    return json.dumps(report, indent=2, allow_nan=False)
+
+
+@dataclass(frozen=True)
+class SpiralData:
+    train: tuple[Sample, ...]
+    validation: tuple[Sample, ...]
+    test: tuple[Sample, ...]
+
+    @classmethod
+    def generate(cls, seed: int) -> SpiralData:
+        def split(name: str, per_arm: int) -> tuple[Sample, ...]:
+            rng = Random(f"spirals:{seed}:{name}")
+            points: list[Sample] = []
+            for label in (0, 1):
+                for i in range(per_arm):
+                    t = (i + rng.random()) / per_arm
+                    r = 0.12 + 0.88 * t
+                    angle = 1.7 * pi * t + label * pi + rng.gauss(0, 0.10)
+                    points.append((r * cos(angle) + rng.gauss(0, 0.015),
+                                   r * sin(angle) + rng.gauss(0, 0.015), label))
+            rng.shuffle(points)
+            return tuple(points)
+
+        return cls(split("train", 64), split("validation", 32), split("test", 32))
+
+
+def sigmoid(logit: float) -> float:
+    e = exp(-abs(logit))
+    return (1 if logit >= 0 else e) / (1 + e)
+
+
+class DenseNetwork:
+    """Tanh MLP with a linear output logit. The last entry in each neuron's row is its bias."""
+
+    def __init__(self, widths: Sequence[int], seed: int) -> None:
+        if len(widths) < 2 or widths[0] != 2 or widths[-1] != 1 or min(widths) < 1:
+            raise ValueError("A spiral classifier needs two inputs, positive layer widths, and one output.")
+        self.widths = tuple(widths)
+        self.weights: Weights = []
+        rng = Random(seed)
+        for fan_in, fan_out in zip(widths, widths[1:]):
+            limit = sqrt(6 / (fan_in + fan_out))
+            self.weights.append([[rng.uniform(-limit, limit) for _ in range(fan_in)] + [0.0] for _ in range(fan_out)])
+        self.first_moment = self._zeros()
+        self.second_moment = self._zeros()
+        self.updates = 0
+
+    def _zeros(self) -> Weights:
+        return [[[0.0] * len(row) for row in layer] for layer in self.weights]
+
+    @property
+    def parameter_count(self) -> int:
+        return sum(len(row) for layer in self.weights for row in layer)
+
+    def activations(self, x: float, y: float) -> list[list[float]]:
+        states = [[x, y]]
+        for layer in self.weights[:-1]:
+            inputs = states[-1]
+            states.append([tanh(row[-1] + sum(map(mul, row, inputs))) for row in layer])
+        output = self.weights[-1][0]
+        states.append([output[-1] + sum(map(mul, output, states[-1]))])
+        return states
+
+    def metrics(self, samples: Sequence[Sample]) -> tuple[float, int]:
+        if not samples:
+            raise ValueError("Evaluation needs at least one labeled example.")
+        loss, correct = 0.0, 0
+        for x, y, target in samples:
+            logit = self.activations(x, y)[-1][0]
+            loss += max(logit, 0) - target * logit + log1p(exp(-abs(logit)))
+            correct += int(logit >= 0) == target
+        return loss / len(samples), correct
+
+    def gradients(self, batch: Sequence[Sample]) -> Weights:
+        """Derivative of mean binary cross-entropy, backpropagated through every layer."""
+        if not batch:
+            raise ValueError("A mini-batch cannot be empty.")
+        gradients = self._zeros()
+        for x, y, target in batch:
+            states = self.activations(x, y)
+            delta = [(sigmoid(states[-1][0]) - target) / len(batch)]
+            for layer in reversed(range(len(self.weights))):
+                inputs = states[layer]
+                upstream = [0.0] * len(inputs) if layer else None
+                for row, grad, d in zip(self.weights[layer], gradients[layer], delta):
+                    grad[-1] += d
+                    for j, value in enumerate(inputs):
+                        grad[j] += d * value
+                        if upstream is not None:
+                            upstream[j] += d * row[j]
+                if upstream is not None:
+                    delta = [d * (1 - value * value) for d, value in zip(upstream, inputs)]
+        return gradients
+
+    def train_batch(self, batch: Sequence[Sample]) -> None:
+        gradients = self.gradients(batch)
+        self.updates += 1
+        b1, b2 = ADAM_BETAS
+        c1, c2 = 1 - b1**self.updates, 1 - b2**self.updates
+        for layer, grads, first, second in zip(self.weights, gradients, self.first_moment, self.second_moment):
+            for row, grad, m, v in zip(layer, grads, first, second):
+                for j, g in enumerate(grad):
+                    m[j] = b1 * m[j] + (1 - b1) * g
+                    v[j] = b2 * v[j] + (1 - b2) * g * g
+                    row[j] -= ADAM_RATE * (m[j] / c1) / (sqrt(v[j] / c2) + ADAM_EPSILON)
+
+
+class DepthTrack:
+    def __init__(self, model: DenseNetwork, validation: Sequence[Sample]) -> None:
+        self.model = model
+        self.history = [Score.measure(model, validation)]
+        self.best_epoch = 0
+        self.best_weights = deepcopy(model.weights)
+
+    def validate(self, validation: Sequence[Sample]) -> None:
+        score = Score.measure(self.model, validation)
+        if score.loss < self.history[self.best_epoch].loss:
+            self.best_epoch = len(self.history)
+            self.best_weights = deepcopy(self.model.weights)
+        self.history.append(score)
+
+    def finish(self, test: Sequence[Sample]) -> Score:
+        self.model.weights = deepcopy(self.best_weights)
+        return Score.measure(self.model, test)
+
+
+class Embedding(NamedTuple):
+    raw: Point
+    hidden: Point3D
+    target: int
+    logit: float
+
+    @property
+    def prediction(self) -> int:
+        return int(self.logit >= 0)
+
+
+def check_epochs(epochs: int) -> None:
+    if not 1 <= epochs <= 500:
+        raise ValueError("Depth Lab needs an epoch budget between 1 and 500.")
+
+
+class DepthExperiment:
+    """Paired depth-versus-width experiment with one shared mini-batch order."""
+
+    def __init__(self, seed: int = 7, epochs: int = DEFAULT_DEPTH_EPOCHS) -> None:
+        check_epochs(epochs)
+        self.seed, self.epoch_limit, self.epoch = seed, epochs, 0
+        self.data = SpiralData.generate(seed)
+        self.tracks = {name: DepthTrack(DenseNetwork(shape, seed), self.data.validation)
+                       for name, shape in DEPTH_SHAPES.items()}
+        self._shuffle = Random(f"spiral-batches:{seed}")
+        self.test_scores: dict[str, Score] | None = None
+
+    def step(self) -> None:
+        if self.test_scores is not None:
+            raise RuntimeError("The paired experiment has finished. Reset before training again.")
+        order = list(self.data.train)
+        self._shuffle.shuffle(order)
+        for start in range(0, len(order), MINIBATCH):
+            batch = order[start:start + MINIBATCH]
+            for track in self.tracks.values():
+                track.model.train_batch(batch)
+        self.epoch += 1
+        for track in self.tracks.values():
+            track.validate(self.data.validation)
+        if self.epoch == self.epoch_limit:
+            self.test_scores = {name: track.finish(self.data.test) for name, track in self.tracks.items()}
+
+    def embeddings(self) -> list[Embedding]:
+        model = self.tracks["deep"].model
+        points: list[Embedding] = []
+        for a, b, target in self.data.validation:
+            states = model.activations(a, b)
+            h1, h2, h3 = states[-2]
+            points.append(Embedding((a, b), (h1, h2, h3), target, states[-1][0]))
+        return points
+
+    def report(self) -> dict[str, object]:
+        return {
+            "benchmark": "spiral-depth-vs-width-v1", "seed": self.seed,
+            "epoch_limit": self.epoch_limit, "epochs_completed": self.epoch,
+            "split_sizes": {"train": len(self.data.train), "validation": len(self.data.validation), "test": len(self.data.test)},
+            "optimizer": {"name": "Adam", "learning_rate": ADAM_RATE, "betas": ADAM_BETAS,
+                          "epsilon": ADAM_EPSILON, "batch_size": MINIBATCH},
+            "models": {name: {"layers": t.model.widths, "parameters": t.model.parameter_count,
+                              "updates": t.model.updates, "best_epoch": t.best_epoch,
+                              "validation_by_epoch": [asdict(score) for score in t.history]}
+                       for name, t in self.tracks.items()},
+            "test": None if self.test_scores is None else {k: asdict(v) for k, v in self.test_scores.items()},
+        }
+
+
+def decision_plane(output_row: Sequence[float]) -> list[Point3D]:
+    """Intersect the output logit's zero plane with the [-1, 1]^3 tanh activation cube."""
+    if len(output_row) != 4:
+        raise ValueError("The readout needs three weights and a bias.")
+    vertices: set[Point3D] = set()
+    for i, weight in enumerate(output_row[:3]):
+        if weight == 0:
+            continue
+        j, k = (i + 1) % 3, (i + 2) % 3
+        for u in (-1.0, 1.0):
+            for v in (-1.0, 1.0):
+                t = -(output_row[-1] + u * output_row[j] + v * output_row[k]) / weight
+                if -1 <= t <= 1:
+                    p = [0.0, 0.0, 0.0]
+                    p[i], p[j], p[k] = t, u, v
+                    vertices.add((p[0], p[1], p[2]))
+    if len(vertices) < 3:
+        return []
+    normal_axis = max(range(3), key=lambda i: abs(output_row[i]))
+    j, k = (normal_axis + 1) % 3, (normal_axis + 2) % 3
+    cj, ck = (sum(p[axis] for p in vertices) / len(vertices) for axis in (j, k))
+    return sorted(vertices, key=lambda p: atan2(p[k] - ck, p[j] - cj))
 
 
 class Visualizer:
-    def __init__(self, root: tk.Tk, *, seed: int = 7, budget: int = DEFAULT_BUDGET) -> None:
+    def __init__(self, root: tk.Tk, *, seed: int = 7, budget: int = DEFAULT_BUDGET,
+                 depth_epochs: int = DEFAULT_DEPTH_EPOCHS) -> None:
         self.root = root
         self.manual_network = XorNetwork()
         self.mission = ExperimentAgent(seed, budget)
-        self.agent_mode: bool = False
+        self.depth = DepthExperiment(seed, depth_epochs)
+        self.lab: Lab = "model"
+        self._embeddings: list[Embedding] = []
+        self._plane: list[Point3D] = []
+        self._depth_probe: int | None = None
         self.manual_view = DEFAULT_VIEW
         self.timer: str | None = None
         self.anim_timer: str | None = None
@@ -370,7 +606,13 @@ class Visualizer:
         self._animate()
 
     @property
+    def agent_mode(self) -> bool:
+        return self.lab == "agent"
+
+    @property
     def network(self) -> XorNetwork:
+        if self.lab == "depth":
+            raise RuntimeError("Depth Lab has two models; use the experiment's deep and shallow tracks.")
         return self.mission.agent.model if self.agent_mode else self.manual_network
 
     def _font(self, size: int, weight: str = "normal") -> tuple[str, int, str]:
@@ -442,7 +684,7 @@ class Visualizer:
         row.pack(anchor="w")
         tk.Label(row, text="NEURAL", bg=BG, fg=CYAN, font=self._font(24, "bold")).pack(side="left")
         tk.Label(row, text=" LAB", bg=BG, fg=TEXT, font=self._font(24, "bold")).pack(side="left")
-        tk.Label(title, text="Train by hand, or watch an agent choose its own examples.",
+        tk.Label(title, text="Explore active learning and deep representations in 3D.",
                  bg=BG, fg=MUTED, font=self._font(10)).pack(anchor="w")
         self.accuracy_value = self._chip(header, "ACCURACY")
         self.loss_value = self._chip(header, "LOSS")
@@ -459,8 +701,10 @@ class Visualizer:
         controls.pack(side="bottom", fill="x", pady=(14, 0))
         bar = tk.Frame(controls, bg=PANEL, padx=16, pady=12)
         bar.pack(fill="x")
-        tk.Label(bar, text="Input pair", bg=PANEL, fg=MUTED, font=self._font(9)).pack(side="left", padx=(0, 8))
-        self.choice = ttk.Combobox(bar, width=6, state="readonly", values=[f"{a}, {b}" for a, b, _ in SAMPLES])
+        self.input_controls = tk.Frame(bar, bg=PANEL)
+        self.input_controls.pack(side="left")
+        tk.Label(self.input_controls, text="Input pair", bg=PANEL, fg=MUTED, font=self._font(9)).pack(side="left", padx=(0, 8))
+        self.choice = ttk.Combobox(self.input_controls, width=6, state="readonly", values=[f"{a}, {b}" for a, b, _ in SAMPLES])
         self.choice.current(1)
         self.choice.pack(side="left", padx=(0, 18))
         self.choice.bind("<<ComboboxSelected>>", lambda _: self.refresh())
@@ -485,15 +729,20 @@ class Visualizer:
         self.model_panel.rowconfigure(0, weight=2)
         self.model_panel.rowconfigure(1, weight=1)
         self.agent_panel = tk.Frame(self.tabs, bg=PANEL, padx=10, pady=8)
+        self.depth_panel = tk.Frame(self.tabs, bg=PANEL, padx=10, pady=8)
         self.tabs.add(self.model_panel, text="Model")
         self.tabs.add(self.agent_panel, text="Experiment agent")
+        self.tabs.add(self.depth_panel, text="Depth Lab")
         network_card = self._card(body, "NETWORK")
         network_card.pack(side="left", fill="both", expand=True)
         tools = tk.Frame(network_card, bg=PANEL)
         tools.pack(fill="x", padx=14, pady=(0, 8))
+        self.xor_views = tk.Frame(tools, bg=PANEL)
+        self.xor_views.pack(side="left")
+        self.depth_title = tk.Label(tools, text="REPRESENTATION LEARNING", bg=PANEL, fg=CYAN, font=self._font(10, "bold"))
         self.view_buttons: dict[str, ttk.Button] = {}
         for key, name in VIEWS:
-            button = ttk.Button(tools, text=name, style="Seg.TButton", command=lambda view=key: self.set_view(view))
+            button = ttk.Button(self.xor_views, text=name, style="Seg.TButton", command=lambda view=key: self.set_view(view))
             button.pack(side="left", padx=(0, 6))
             self.view_buttons[key] = button
         self.autorotate = tk.BooleanVar(value=True)
@@ -526,8 +775,28 @@ class Visualizer:
         self.loss_canvas.pack(fill="both", expand=True, padx=14, pady=(0, 5))
         self.loss_canvas.bind("<Configure>", lambda _: self._draw_loss())
         self._build_mission_panel()
-        self.model_panel.bind("<Map>", lambda _: self._change_lab(False))
-        self.agent_panel.bind("<Map>", lambda _: self._change_lab(True))
+        self._build_depth_panel()
+        self.model_panel.bind("<Map>", lambda _: self._change_lab("model"))
+        self.agent_panel.bind("<Map>", lambda _: self._change_lab("agent"))
+        self.depth_panel.bind("<Map>", lambda _: self._change_lab("depth"))
+
+    def _build_depth_panel(self) -> None:
+        panel = self.depth_panel
+        tk.Label(panel, text="DEPTH vs WIDTH", fg=CYAN, bg=PANEL, font=self._font(10, "bold")).pack(anchor="w")
+        models = [f"{name.title()}: " + " \u2192 ".join(map(str, t.model.widths)) for name, t in self.depth.tracks.items()]
+        count = self.depth.tracks["deep"].model.parameter_count
+        tk.Label(panel, text="\n".join(models + [f"{count} parameters each. Same batches."]),
+                 bg=PANEL, fg=TEXT, justify="left", font=self._font(9)).pack(anchor="w", pady=6)
+        self.depth_progress = ttk.Progressbar(panel, maximum=self.depth.epoch_limit, style="Budget.Horizontal.TProgressbar")
+        self.depth_progress.pack(fill="x")
+        self.depth_status = tk.Label(panel, bg=PANEL, fg=TEXT, justify="left", anchor="w", wraplength=238)
+        self.depth_status.pack(fill="x", pady=7)
+        ttk.Button(panel, text="Save comparison (JSON)", command=self._save_report).pack(side="bottom", fill="x", pady=(6, 0))
+        tk.Label(panel, text="VALIDATION LOSS", bg=PANEL, fg=MUTED, font=self._font(8, "bold")).pack(anchor="w")
+        self.depth_chart = tk.Canvas(panel, width=LOSS_WIDTH, height=LOSS_HEIGHT, bg=PANEL, highlightthickness=0)
+        self.depth_chart.pack(fill="both", expand=True)
+        self.depth_chart.bind("<Configure>", lambda _: self._draw_depth_loss())
+        tk.Label(panel, text="Deep: cyan     Shallow: gold", bg=PANEL, fg=TEXT, font=self._font(8)).pack(anchor="w")
 
     def _build_mission_panel(self) -> None:
         panel = self.agent_panel
@@ -573,28 +842,43 @@ class Visualizer:
         self.journal.yview_moveto(0)
 
     def _save_report(self) -> None:
+        experiment = self.depth if self.lab == "depth" else self.mission
+        prefix = "neural-depth" if self.lab == "depth" else "neural-lab"
         name = filedialog.asksaveasfilename(parent=self.root, title="Save experiment evidence",
                                             defaultextension=".json", filetypes=[("JSON report", "*.json")],
-                                            initialfile=f"neural-lab-seed-{self.mission.seed}.json")
+                                            initialfile=f"{prefix}-seed-{experiment.seed}.json")
         if name:
             try:
-                Path(name).write_text(self.mission.report_json() + "\n", encoding="utf-8")
+                Path(name).write_text(encode_report(experiment.report()) + "\n", encoding="utf-8")
             except OSError as exc:
                 messagebox.showerror("Could not save report", str(exc), parent=self.root)
 
-    def _change_lab(self, agent_mode: bool) -> None:
-        if agent_mode == self.agent_mode:
+    def _change_lab(self, lab: Lab) -> None:
+        if lab == self.lab:
             return
-        self.agent_mode = agent_mode
-        self.pause()
-        if agent_mode:
+        if self.lab == "model":
             self.manual_view = self.view
-            self.sliders.pack_forget()
-            self.help_text.configure(text="Showing the retained model. Surface dots are acquired labels; gold rings mark the latest batch.")
+        self.lab = lab
+        self.pause()
+        if lab == "depth":
+            self.input_controls.pack_forget()
+            self.xor_views.pack_forget()
+            self.depth_title.pack(side="left")
         else:
+            self.depth_title.pack_forget()
+            self.xor_views.pack(side="left")
+            self.input_controls.pack(side="left", before=self.train_button)
+        if lab == "model":
             self.sliders.pack(side="left")
-            self.help_text.configure(text=MANUAL_HINT)
-        self.set_view("surface" if agent_mode else self.manual_view)
+        else:
+            self.sliders.pack_forget()
+        self.root.title("Neural Lab - Depth vs width" if lab == "depth" else "Neural Lab - XOR")
+        self.help_text.configure(text={
+            "model": MANUAL_HINT,
+            "agent": "Showing the retained model. Surface dots are acquired labels; gold rings mark the latest batch.",
+            "depth": DEPTH_HINT,
+        }[lab])
+        self.set_view({"model": self.manual_view, "agent": "surface", "depth": "embedding"}[lab])
 
     def _epochs_per_frame(self) -> int:
         return max(1, round(self.speed.get()))
@@ -605,29 +889,36 @@ class Visualizer:
         self.rate_label.configure(text=f"{self.rate.get():.2f}")
 
     def advance(self, epochs: int = 1) -> None:
-        if self.agent_mode:
-            raise RuntimeError("Use a mission decision to change the agent's checkpoint.")
+        if self.lab != "model":
+            raise RuntimeError("Manual training is only available in the Model tab.")
         for _ in range(epochs):
             self.manual_network.train_epoch()
         self.refresh()
 
     def _step(self) -> None:
-        if self.agent_mode:
+        if self.lab == "model":
+            self.advance()
+            return
+        if self.lab == "agent":
             self.mission.step()
             self._update_journal()
-            self.refresh()
-            if self.mission.stop_reason is not None:
-                self.pause()
         else:
-            self.advance()
+            self.depth.step()
+        self.refresh()
+        if self._finished():
+            self.pause()
+
+    def _finished(self) -> bool:
+        return ((self.lab == "agent" and self.mission.stop_reason is not None)
+                or (self.lab == "depth" and self.depth.test_scores is not None))
 
     def _set_run_controls(self, running: bool) -> None:
-        done = self.agent_mode and self.mission.stop_reason is not None
-        start = "Run agent" if self.agent_mode else "\u25b6  Train"
+        done = self._finished()
+        start, step, reset = {"model": ("\u25b6  Train", "Step", "Reset"), "agent": ("Run agent", "Next decision", "New mission"),
+                              "depth": ("Train both", "Step epoch", "Restart")}[self.lab]
         self.train_button.configure(text="\u275a\u275a  Pause" if running else start, state="disabled" if done else "normal")
-        self.step_button.configure(text="Next decision" if self.agent_mode else "Step",
-                                   state="disabled" if running or done else "normal")
-        self.reset_button.configure(text="New mission" if self.agent_mode else "Reset")
+        self.step_button.configure(text=step, state="disabled" if running or done else "normal")
+        self.reset_button.configure(text=reset)
 
     def toggle_training(self) -> None:
         if self.timer is not None:
@@ -638,13 +929,13 @@ class Visualizer:
 
     def _tick(self) -> None:
         self.timer = None
-        if self.agent_mode:
-            self._step()
-            if self.mission.stop_reason is not None:
-                return
-        else:
+        if self.lab == "model":
             self.advance(self._epochs_per_frame())
-        self.timer = self.root.after(750 if self.agent_mode else 60, self._tick)
+        else:
+            self._step()
+            if self._finished():
+                return
+        self.timer = self.root.after({"model": 60, "agent": 750, "depth": 25}[self.lab], self._tick)
 
     def pause(self) -> None:
         if self.timer is not None:
@@ -653,9 +944,12 @@ class Visualizer:
         self._set_run_controls(False)
 
     def reset(self) -> None:
-        if self.agent_mode:
+        if self.lab == "agent":
             self.mission = ExperimentAgent(self.mission.seed, self.mission.budget)
             self._update_journal()
+        elif self.lab == "depth":
+            self.depth = DepthExperiment(self.depth.seed, self.depth.epoch_limit)
+            self._depth_probe = None
         else:
             self.manual_network = XorNetwork()
             self._sync_controls()
@@ -681,6 +975,8 @@ class Visualizer:
         self.refresh()
 
     def set_view(self, view: str) -> None:
+        if (self.lab == "depth" and view != "embedding") or (self.lab != "depth" and view not in self.view_buttons):
+            raise ValueError(f"View {view!r} is not available in the {self.lab} lab.")
         self.view = view
         for key, button in self.view_buttons.items():
             button.configure(style="Active.Seg.TButton" if key == view else "Seg.TButton")
@@ -691,6 +987,14 @@ class Visualizer:
         self.refresh()
 
     def _drag_start(self, event: tk.Event) -> None:
+        if self.lab == "depth" and event.x < self._canvas_size()[0] * RAW_PANEL_FRACTION:
+            hits = set(self.canvas.find_overlapping(event.x - 2, event.y - 2, event.x + 2, event.y + 2))
+            inputs = self.canvas.find_withtag("raw-input")
+            self._depth_probe = next((i for i in reversed(range(len(inputs))) if inputs[i] in hits), None)
+            self._drag_last = None
+            self._show_probe()
+            self._render_3d()
+            return
         self._drag_last = (event.x, event.y)
 
     def _drag_move(self, event: tk.Event) -> None:
@@ -725,26 +1029,65 @@ class Visualizer:
         self.canvas.tag_lower("grid")
 
     def refresh(self) -> None:
+        if self.lab == "depth":
+            self._refresh_depth()
+            return
         a, b, target = SAMPLES[self.choice.current()]
         hidden, probability = self.network.forward(a, b)
         self._scene = (a, b, hidden, probability)
         if self.view == "surface":
             self._surface = self._sample_surface()
         self._draw_scene()
-        if self.agent_mode:
+        if self.lab == "agent":
             score = self.mission.agent.score
         else:
             self._update_heatmap(a, b)
             self._draw_loss()
             score = Score.measure(self.network, SAMPLES)
-        self.epoch_value.configure(text=f"{self.network.epoch:,}")
-        self.loss_value.configure(text=f"{score.loss:.4f}")
-        self.accuracy_value.configure(text=f"{score.correct}/{score.total}", fg=GREEN if score.correct == score.total else TEXT)
+        self._show_score(self.network.epoch, score)
         prediction = int(probability >= 0.5)
         self.result.configure(
             text=f"{a} XOR {b}     Target: {target}     Prediction: {prediction}     P(1): {probability:.1%}",
             fg=GREEN if prediction == target else AMBER,
         )
+
+    def _show_score(self, epoch: int, score: Score) -> None:
+        self.epoch_value.configure(text=f"{epoch:,}")
+        self.loss_value.configure(text=f"{score.loss:.4f}")
+        self.accuracy_value.configure(text=f"{score.correct}/{score.total}", fg=GREEN if score.correct == score.total else TEXT)
+
+    def _refresh_depth(self) -> None:
+        run = self.depth
+        deep = run.tracks["deep"]
+        self._embeddings = run.embeddings()
+        self._plane = decision_plane(deep.model.weights[-1][0])
+        self._show_probe()
+        self._render_3d()
+        self._draw_depth_loss()
+        self.depth_progress.configure(value=run.epoch)
+        status = (f"Epoch {run.epoch}/{run.epoch_limit}   |   Seed {run.seed}\n"
+                  f"Adam updates per model: {deep.model.updates}\n")
+        if run.test_scores is None:
+            split = "Validation"
+            scores = {name: track.history[-1] for name, track in run.tracks.items()}
+            status += "Test set sealed until training ends."
+        else:
+            split, scores = "Test", run.test_scores
+            status += (f"Restored best validation checkpoints:\nDeep epoch {deep.best_epoch}, "
+                       f"shallow epoch {run.tracks['shallow'].best_epoch}.")
+        self.depth_status.configure(text=status)
+        self._show_score(run.epoch, scores["deep"])
+        self.result.configure(text=f"{split} accuracy    Deep: {scores['deep'].correct}/{scores['deep'].total}"
+                              f"     Shallow: {scores['shallow'].correct}/{scores['shallow'].total}", fg=TEXT)
+
+    def _show_probe(self) -> None:
+        if self._depth_probe is None:
+            self.help_text.configure(text=DEPTH_HINT)
+            return
+        point = self._embeddings[self._depth_probe]
+        vector = ", ".join(f"{h:+.3f}" for h in point.hidden)
+        self.help_text.configure(text=f"Point {self._depth_probe + 1}  |  class {point.target}  |  hidden = ({vector})"
+                                 f"  |  P(class 1) = {sigmoid(point.logit):.2%}")
 
     def _draw_scene(self) -> None:
         if self.view == "network2d" and self._scene is not None:
@@ -802,10 +1145,12 @@ class Visualizer:
         if self.view == "network2d":
             self._draw_pulses()
         else:
-            if self.autorotate.get() and self._drag_last is None:
+            rotating = self.autorotate.get() and self._drag_last is None
+            if rotating:
                 # Integrates to a gentle left-right sway so the layers keep reading left to right.
                 self.yaw += SWAY_SPEED * cos(self.frame * 0.015)
-            self._render_3d()
+            if rotating or self.lab != "depth":
+                self._render_3d()
         self.anim_timer = self.root.after(FRAME_MS, self._animate)
 
     def _draw_pulses(self) -> None:
@@ -828,7 +1173,8 @@ class Visualizer:
         if self._edges:
             self.canvas.tag_lower("pulse", "node")
 
-    def _projector(self, width: int, height: int, span_x: float, span_y: float) -> tuple[Callable[..., Projected], float]:
+    def _projector(self, width: float, height: float, span_x: float, span_y: float,
+                   offset_x: float = 0.0) -> tuple[Callable[..., Projected], float]:
         unit = min(width / span_x, height / span_y) * self.zoom
         cos_y, sin_y = cos(self.yaw), sin(self.yaw)
         cos_p, sin_p = cos(self.pitch), sin(self.pitch)
@@ -839,16 +1185,19 @@ class Visualizer:
             screen_up = y * cos_p + turned_z * sin_p
             depth = turned_z * cos_p - y * sin_p
             perspective = CAMERA_DISTANCE / (CAMERA_DISTANCE + depth)
-            return Projected(width / 2 + turned_x * unit * perspective, height / 2 - screen_up * unit * perspective,
+            return Projected(offset_x + width / 2 + turned_x * unit * perspective, height / 2 - screen_up * unit * perspective,
                              perspective * unit, depth)
 
         return project, unit
 
     def _render_3d(self) -> None:
         """Redraw the whole 3D scene back to front, because the camera moves every frame."""
+        self.canvas.delete("scene", "pulse")
+        if self.lab == "depth":
+            self._render_embeddings()
+            return
         if self._scene is None:
             return
-        self.canvas.delete("scene", "pulse")
         width, height = self._canvas_size()
         if self.view == "surface":
             project, unit = self._projector(width, height, 3.8, 3.4)
@@ -856,6 +1205,57 @@ class Visualizer:
         else:
             project, unit = self._projector(width, height, 5.4, 3.4)
             self._render_network_3d(project, unit)
+
+    def _render_embeddings(self) -> None:
+        canvas = self.canvas
+        width, height = self._canvas_size()
+        split = width * RAW_PANEL_FRACTION
+        ox, oy = split / 2, height / 2
+        radius = min(split * 0.41, height * 0.37)
+        project, unit = self._projector(width - split, height, 3.8, 3.6, offset_x=split)
+        origin = project(0, 0, 0)
+        for axis, tip in zip(("h1", "h2", "h3"), ((1.2, 0, 0), (0, 1.2, 0), (0, 0, 1.2))):
+            end = project(*tip)
+            canvas.create_line(origin.x, origin.y, end.x, end.y, fill=MUTED, tags="scene")
+            canvas.create_text(end.x, end.y, text=axis, fill=TEXT, font=self._font(8), tags="scene")
+        if self._plane:
+            vertices = [project(*p) for p in self._plane]
+            canvas.create_polygon(*[v for p in vertices for v in (p.x, p.y)], fill="", outline=GREEN,
+                                  width=2, dash=(5, 3), tags=("scene", "readout-plane"))
+
+        def dot(x: float, y: float, r: float, point: Embedding, tag: str) -> None:
+            wrong = point.target != point.prediction
+            canvas.create_oval(x - r, y - r, x + r, y + r, fill=CYAN if point.target else PINK,
+                               outline=AMBER if wrong else BG, width=2 if wrong else 1, tags=("scene", tag))
+
+        def highlight(x: float, y: float, r: float) -> None:
+            canvas.create_oval(x - r, y - r, x + r, y + r, outline=TEXT, width=2, tags=("scene", "probe-ring"))
+
+        def raw_xy(p: Embedding) -> Point:
+            return ox + p.raw[0] * radius / 1.1, oy - p.raw[1] * radius / 1.1
+
+        selected = self._embeddings[self._depth_probe] if self._depth_probe is not None else None
+        cloud = [(project(*p.hidden), p) for p in self._embeddings]
+        for projected, p in sorted(cloud, key=lambda pair: pair[0].depth, reverse=True):
+            dot(projected.x, projected.y, 4.5 * projected.px / unit, p, "embedding")
+        if selected is not None:
+            pos = project(*selected.hidden)
+            highlight(pos.x, pos.y, 4.5 * pos.px / unit + 4)
+        # The fixed input inset stays readable even when the 3D view is zoomed in.
+        canvas.create_rectangle(0, 0, split, height, fill=PANEL, outline="", tags="scene")
+        canvas.create_rectangle(ox - radius, oy - radius, ox + radius, oy + radius, outline=BORDER, tags="scene")
+        canvas.create_line(ox - radius, oy, ox + radius, oy, fill=BORDER, tags="scene")
+        canvas.create_line(ox, oy - radius, ox, oy + radius, fill=BORDER, tags="scene")
+        canvas.create_line(split, 32, split, height - 22, fill=BORDER, tags="scene")
+        for p in self._embeddings:
+            dot(*raw_xy(p), 3.5, p, "raw-input")
+        if selected is not None:
+            highlight(*raw_xy(selected), 7.5)
+        for x, title in ((ox, "Raw spiral inputs"), ((split + width) / 2, "Learned 3D representation")):
+            canvas.create_text(x, 15, text=title, fill=TEXT, font=self._font(10, "bold"), tags="scene")
+        legend = "Green outline: output probability = 50%" if self._plane else "No 50% boundary inside the activation cube"
+        canvas.create_text((split + width) / 2, height - 12, text=legend,
+                           fill=GREEN, font=self._font(8), tags="scene")
 
     def _paint_back_to_front(self, parts: list[DrawPart]) -> None:
         for _, draw, args in sorted(parts, key=lambda part: part[0], reverse=True):
@@ -988,7 +1388,7 @@ class Visualizer:
             marker = project(x, (target - 0.5) * MARKER_RELIEF, z)
             parts.append((min(on_surface.depth, marker.depth) - 0.25, self._marker,
                           (on_surface, marker, target, (sa, sb) == selected, abs(target - prediction) < 0.5)))
-        if self.agent_mode and self.mission.decisions:
+        if self.lab == "agent" and self.mission.decisions:
             recent = set(self.mission.decisions[-1].agent.queries)
             for sample in self.mission.agent.labels[len(SAMPLES):]:
                 a, b, target = sample
@@ -1030,7 +1430,7 @@ class Visualizer:
             for c, item in enumerate(row):
                 x, y = left + c * cell, top + r * cell
                 self.heat.coords(item, x, y, x + cell, y + cell)
-        if not self.agent_mode:
+        if self.lab == "model":
             a, b, _ = SAMPLES[self.choice.current()]
             self._update_heatmap(a, b)
 
@@ -1054,14 +1454,28 @@ class Visualizer:
             self.heat.create_text(x, y, text=str(target), fill=TEXT, font=self._font(10, "bold"), tags="pt")
 
     def _draw_loss(self) -> None:
-        canvas, pad = self.loss_canvas, 8
+        self._loss_plot(self.loss_canvas, [(self.manual_network.loss_history, CYAN)])
+
+    def _draw_depth_loss(self) -> None:
+        self._loss_plot(self.depth_chart, [([s.loss for s in self.depth.tracks[name].history], color)
+                                          for name, color in (("deep", CYAN), ("shallow", AMBER))])
+
+    def _loss_plot(self, canvas: tk.Canvas, series: Sequence[tuple[Sequence[float], str]]) -> None:
+        pad = 8
         canvas.delete("all")
         width, height = canvas.winfo_width(), canvas.winfo_height()
         if width <= 2 * pad or height <= 2 * pad:
             return
-        history = self.network.loss_history
+        curves: list[tuple[list[float], str]] = []
+        for history, color in series:
+            if len(history) >= 2:
+                step = max(1, len(history) // (width - 2 * pad))
+                points = list(history[::step])
+                if (len(history) - 1) % step:
+                    points.append(history[-1])
+                curves.append((points, color))
         chance = log(2)
-        ceiling = max(chance * 1.15, history[0] * 1.05 if history else 0)
+        ceiling = max(chance * 1.15, max((max(points) for points, _ in curves), default=0.0) * 1.05)
 
         def y_of(value: float) -> float:
             return height - pad - (height - 2 * pad) * min(value / ceiling, 1)
@@ -1069,40 +1483,52 @@ class Visualizer:
         canvas.create_line(pad, y_of(chance), width - pad, y_of(chance), fill=BORDER, dash=(4, 4))
         canvas.create_text(width - pad, y_of(chance) - 3, text="chance", anchor="se", fill=MUTED,
                            font=self._font(8))
-        if len(history) < 2:
+        if not curves:
             canvas.create_text(width / 2, height / 2, text="Press Train to watch loss fall",
                                fill=MUTED, font=self._font(9))
             return
-        step = max(1, len(history) // (width - 2 * pad))
-        points = history[::step]
-        if (len(history) - 1) % step:
-            points.append(history[-1])
-        coords: list[float] = []
-        for i, value in enumerate(points):
-            coords += [pad + (width - 2 * pad) * i / (len(points) - 1), y_of(value)]
-        canvas.create_line(*coords, fill=CYAN, width=2, capstyle="round", joinstyle="round")
-        x, y = coords[-2], coords[-1]
-        canvas.create_oval(x - 4, y - 4, x + 4, y + 4, fill=CYAN, outline=PANEL, width=2)
+        for points, color in curves:
+            coords: list[float] = []
+            for i, value in enumerate(points):
+                coords.extend((pad + (width - 2 * pad) * i / (len(points) - 1), y_of(value)))
+            canvas.create_line(*coords, fill=color, width=2, capstyle="round", joinstyle="round")
+            x, y = coords[-2], coords[-1]
+            canvas.create_oval(x - 4, y - 4, x + 4, y + 4, fill=color, outline=PANEL, width=2)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--benchmark", action="store_true", help="Run both policies without opening a window and print JSON.")
-    parser.add_argument("--seed", type=int, default=7, help="Mission seed for data splits, weights and sampling.")
-    parser.add_argument("--budget", type=int, default=DEFAULT_BUDGET, help="Total labels per policy, including the four corners.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--benchmark", action="store_true", help="Run the active-learning comparison and print JSON.")
+    modes.add_argument("--depth-benchmark", action="store_true", help="Train the paired spiral classifiers and print JSON.")
+    parser.add_argument("--seed", type=int, default=7, help="Seed for data, weights, and sampling.")
+    parser.add_argument("--budget", type=int, help=f"Active-learning labels per policy (default {DEFAULT_BUDGET}).")
+    parser.add_argument("--epochs", type=int, help=f"Depth Lab training epochs per model (default {DEFAULT_DEPTH_EPOCHS}).")
     args = parser.parse_args(argv)
+    if args.depth_benchmark and args.budget is not None:
+        parser.error("--budget is for the active-learning lab; use --epochs for the depth benchmark.")
+    if args.benchmark and args.epochs is not None:
+        parser.error("--epochs is for Depth Lab; use --budget for the active-learning benchmark.")
+    budget = DEFAULT_BUDGET if args.budget is None else args.budget
+    epochs = DEFAULT_DEPTH_EPOCHS if args.epochs is None else args.epochs
     try:
-        check_budget(args.budget)
+        check_budget(budget)
+        check_epochs(epochs)
     except ValueError as exc:
         parser.error(str(exc))
     if args.benchmark:
-        mission = ExperimentAgent(args.seed, args.budget)
+        mission = ExperimentAgent(args.seed, budget)
         while mission.stop_reason is None:
             mission.step()
         print(mission.report_json())
+    elif args.depth_benchmark:
+        depth = DepthExperiment(args.seed, epochs)
+        while depth.test_scores is None:
+            depth.step()
+        print(encode_report(depth.report()))
     else:
         window = tk.Tk()
-        Visualizer(window, seed=args.seed, budget=args.budget)
+        Visualizer(window, seed=args.seed, budget=budget, depth_epochs=epochs)
         window.mainloop()
 
 
